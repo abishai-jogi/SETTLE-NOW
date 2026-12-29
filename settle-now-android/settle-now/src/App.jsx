@@ -13,7 +13,7 @@ import {
   getLedgerMembers,
   syncRoom,
   deleteLedger,
-  account, logout, signedIn,
+  account, logout, signedIn, rememberedUser, restoreAccount, watchAccountChange,
   reconcileLedgersWithServer,
   isLocalAccount,
 } from "./lib/storage.js";
@@ -24,10 +24,14 @@ import MonthlyTotals from "./components/MonthlyTotals.jsx";
 import MonthlyHistory from "./components/MonthlyHistory.jsx";
 
 export default function App() {
+  const [restoring, setRestoring] = useState(() => Boolean(rememberedUser()));
+  const [retrySession,setRetrySession] = useState(0);
+  const [unavailable,setUnavailable] = useState(false);
   const [members, setMembers] = useState(loadMembers);
   const [userId, setUserId] = useState(() => {
     const id = loadSavedUser();
-    return id && loadMembers().some((m) => m.id === id) ? id : null;
+    if (rememberedUser()) return null;
+    return id && loadMembers().some(m => m.id === id && (signedIn() || isLocalAccount(m))) ? id : null;
   });
   const [selectedLedgerId, setSelectedLedgerId] = useState(null);
   const [view, setView] = useState("chat"); // "chat" | "monthlyTotals" | "monthlyHistory"
@@ -53,6 +57,24 @@ export default function App() {
     if (userId) saveUser(userId);
     else clearUser();
   }, [userId]);
+
+  useEffect(() => watchAccountChange(() => window.location.reload()), []);
+  useEffect(() => {
+    if (!restoring) return;
+    let active = true;
+    const retry = () => setRetrySession(n=>n+1);
+    window.addEventListener("online",retry);
+    setUnavailable(false);
+    restoreAccount().then(user => {
+      if (!active) return;
+      if (user) {
+        setMembers(loadMembers());
+        setUserId(user.id);
+      }
+      setRestoring(false);
+    }).catch(()=>{if (active) setUnavailable(true);});
+    return () => {active=false; window.removeEventListener("online",retry);};
+  }, [restoring,retrySession]);
 
   const [sync, setSync] = useState("Loading");
   const [revision, setRevision] = useState(0);
@@ -145,6 +167,17 @@ export default function App() {
 
   const me = userId ? members.find((m) => m.id === userId) : null;
 
+  if (restoring) return (
+    <main className="paper grid min-h-full place-content-center gap-4 px-6 text-center">
+      <h1 className="font-display text-3xl">Settle Now</h1>
+      <p role="status" className="italic">{unavailable ? "Offline · reconnect to verify your session." : "Opening your ledgers…"}</p>
+      {unavailable && <>
+        <button className="rounded-lg bg-sage px-6 py-3 text-ivory" onClick={()=>setRetrySession(n=>n+1)}>Retry</button>
+        <button className="text-wine" onClick={()=>{logout();setRestoring(false);}}>Sign out</button>
+      </>}
+    </main>
+  );
+
   if (!userId || !me) {
     return (
       <AuthScreen
@@ -233,6 +266,7 @@ export default function App() {
       onRefreshBills={refreshRoom}
       onBack={() => setSelectedLedgerId(null)}
       onLogout={() => {
+        logout();
         setUserId(null);
         setSelectedLedgerId(null);
       }}

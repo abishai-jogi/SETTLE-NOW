@@ -8,6 +8,10 @@ const schema = schemaName();
 const derive = promisify(scrypt);
 const digest = value => createHash("sha256").update(value).digest("hex");
 const route = fn => (req, res, next) => fn(req, res, next).catch(next);
+// Browser sessions use a host-only cookie. Existing bearer clients keep their original contract.
+const cookieName = "__Host-settle";
+const sessionOptions = { httpOnly:true, secure:true, sameSite:"lax", path:"/" };
+const browser = req => req.get("X-Settle-Client")==="pwa";
 const attempts = new Map();
 const windowMs = 60000;
 
@@ -34,6 +38,7 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
   const salt = existing?.salt || randomBytes(16).toString("hex");
   const key = await derive(password, salt, 64, { N: 131072, r: 8, p: 1, maxmem: 192 * 1024 ** 2 });
   const token = randomBytes(32).toString("hex");
+  const days = browser(req) ? 30 : 7;
   let user;
   if (signup) {
     const palette = ["#38699f", "#7b4b94", "#4a8c52", "#b0413e", "#7a5230"];
@@ -44,10 +49,10 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
          INSERT INTO ${schema}.users(id,login_name,name,color,salt,password_hash,created_at,updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(login_name) DO NOTHING RETURNING id,name,color
        ), session AS (
-         INSERT INTO ${schema}.login_sessions SELECT $8,id,now()+interval '7 days' FROM account
+         INSERT INTO ${schema}.login_sessions SELECT $8,id,now()+$9::int*interval '1 day' FROM account
        )
        SELECT * FROM account`,
-      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now(), digest(token)]
+      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now(), digest(token), days]
     );
     user = created.rows[0];
     if (!user) return res.status(409).json({ error: "name_taken" });
@@ -58,15 +63,23 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
     user = { id: existing.id, name: existing.name, color: existing.color };
     await getPool().query(
       `WITH expired AS (DELETE FROM ${schema}.login_sessions WHERE expires_at <= now())
-       INSERT INTO ${schema}.login_sessions VALUES ($1,$2,now()+interval '7 days')`,
-      [digest(token), user.id]
+       INSERT INTO ${schema}.login_sessions VALUES ($1,$2,now()+$3::int*interval '1 day')`,
+      [digest(token), user.id, days]
     );
+  }
+  if (browser(req)) {
+    const maxAge = days * 86400000;
+    res.cookie(cookieName, token, {...sessionOptions,maxAge});
+    return res.json({user,expiresAt:Date.now()+maxAge});
   }
   res.json({ user, token });
 }));
 
 router.use(route(async (req, res, next) => {
-  const token = req.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+  // A custom header is required for every cookie request, including mutations.
+  const token = browser(req)
+    ? req.get("Cookie")?.match(/(?:^|;\s*)__Host-settle=([a-f0-9]{64})(?:;|$)/)?.[1]
+    : req.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
   if (token) {
     req.sessionDigest = digest(token);
     req.user = (await getPool().query(
@@ -74,12 +87,15 @@ router.use(route(async (req, res, next) => {
       [req.sessionDigest]
     )).rows[0];
   }
-  if (!req.user) return res.status(401).json({ error: "sign_in_required" });
+  if (!req.user || (browser(req) && req.get("X-Settle-User") !== req.user.id)) return res.status(401).json({ error: "sign_in_required" });
   next();
 }));
 
+router.get("/auth/session", (req,res) => res.json({user:req.user}));
+
 router.post("/auth/logout", route(async (req, res) => {
   await getPool().query(`DELETE FROM ${schema}.login_sessions WHERE digest=$1`, [req.sessionDigest]);
+  if (browser(req)) res.clearCookie(cookieName, sessionOptions);
   res.sendStatus(204);
 }));
 

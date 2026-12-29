@@ -23,18 +23,61 @@ const API_BASE = (() => {
 })();
 
 const TOKEN = cachePrefix + "session";
-export const signedIn = () => Boolean(sessionStorage.getItem(TOKEN));
+// Persist only a display hint. The credential stays in an HttpOnly cookie.
+const REMEMBERED = cachePrefix + "browser-session";
+export function rememberedUser() {
+  try {
+    const hint = JSON.parse(localStorage.getItem(REMEMBERED));
+    return hint?.expiresAt > Date.now() ? hint.id : null;
+  } catch { return null; }
+}
+export const signedIn = () => Boolean(sessionStorage.getItem(TOKEN) || rememberedUser());
+
+export function watchAccountChange(handler) {
+  const listener = event => {
+    if (event.key === REMEMBERED || event.key === null) {
+      sessionStorage.removeItem(TOKEN);
+      clearUser();
+      handler();
+    }
+  };
+  window.addEventListener("storage", listener);
+  return () => window.removeEventListener("storage", listener);
+}
 
 async function request(url, options = {}) {
-  const token = sessionStorage.getItem(TOKEN);
+  const auth = url === API_BASE+"/api/auth/login" || url === API_BASE+"/api/auth/signup";
+  const token = !auth && sessionStorage.getItem(TOKEN);
+  const marker = localStorage.getItem(REMEMBERED);
   const headers = new Headers(options.headers);
   if (token) headers.set("Authorization", "Bearer " + token);
-  const response = await fetch(url, { ...options, headers, signal: AbortSignal.timeout(12000) });
-  if (token && response.status === 401 && sessionStorage.getItem(TOKEN) === token) {
+  else {
+    headers.set("X-Settle-Client","pwa");
+    if (!auth) headers.set("X-Settle-User", loadSavedUser() || rememberedUser() || "");
+  }
+  const response = await fetch(url, { ...options, headers, credentials:"same-origin", signal: AbortSignal.timeout(12000) });
+  if (!auth && response.status === 401 && marker === localStorage.getItem(REMEMBERED)
+      && token === sessionStorage.getItem(TOKEN)) {
     sessionStorage.removeItem(TOKEN);
+    localStorage.removeItem(REMEMBERED);
+    clearUser();
     window.dispatchEvent(new Event("session-ended"));
   }
   return response;
+}
+
+export async function restoreAccount() {
+  const id = rememberedUser();
+  if (!id) return null;
+  // A restored tab may still have a bearer token from before the upgrade.
+  sessionStorage.removeItem(TOKEN);
+  const response = await request(API_BASE + "/api/auth/session");
+  if (response.status === 401) return null;
+  if (!response.ok) throw new Error("Session check unavailable");
+  const {user} = await response.json();
+  if (user?.id !== id || rememberedUser() !== id) return null;
+  upsertMembers([user]);
+  return user;
 }
 
 // Keep UPI addresses out of localStorage, room snapshots and analytics.
@@ -67,16 +110,19 @@ export async function account(mode, name, password) {
   });
   if (response.status === 409 || response.status === 401) return null;
   if (!response.ok) throw new Error("Sign-in unavailable");
-  const { user, token } = await response.json();
-  if (!user?.id || !token) throw new Error("Invalid account response");
+  const { user, expiresAt } = await response.json();
+  if (!user?.id || !Number.isFinite(expiresAt)) throw new Error("Invalid account response");
   upsertMembers([user]);
-  sessionStorage.setItem(TOKEN, token);
+  sessionStorage.removeItem(TOKEN);
+  localStorage.setItem(REMEMBERED, JSON.stringify({id:user.id,expiresAt}));
+  saveUser(user.id);
   return user;
 }
 
 export function logout() {
-  if (signedIn()) request(API_BASE + "/api/auth/logout", { method: "POST" }).catch(() => {});
+  if (signedIn()) request(API_BASE + "/api/auth/logout", { method: "POST", keepalive:true }).catch(() => {});
   sessionStorage.removeItem(TOKEN);
+  localStorage.removeItem(REMEMBERED);
   clearUser();
 }
 
