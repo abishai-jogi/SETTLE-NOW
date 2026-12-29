@@ -1,3 +1,5 @@
+import { rootCertificates } from "node:tls";
+import supabaseRoot from "./supabase-ca.js";
 import pg from "pg";
 
 let pool;
@@ -17,7 +19,7 @@ export function connectionOptions(value) {
     }
     url.search = "";
     return { connectionString: url.href, ssl: { rejectUnauthorized: true,
-        ...(process.env.SUPABASE_CA_PEM ? {ca: process.env.SUPABASE_CA_PEM.replaceAll("\\n","\n")} : {}) } };
+        ...(process.env.SUPABASE_CA_PEM ? {ca: process.env.SUPABASE_CA_PEM.replaceAll("\\n","\n")} : {ca: [...rootCertificates, supabaseRoot]}) } };
 }
 
 export function getPool() {
