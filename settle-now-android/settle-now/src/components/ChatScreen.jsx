@@ -124,59 +124,36 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
       )}
 
 
-      <header className="sticky top-0 z-30 shadow-md">
-        <div className="bg-charcoal text-ivory">
-          <div className="mx-auto flex w-full max-w-3xl items-center gap-3 px-4 pb-3 pt-3">
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back to ledgers"
-              className="rounded-full p-2 text-champagne transition hover:bg-white/10"
-            >
-              <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
-              </svg>
-            </button>
-            <div className="min-w-0 flex-1">
-              {/* Tappable ledger name → Monthly Totals */}
-              <button
-                type="button"
-                onClick={onMonthlyTotals}
-                title="View monthly totals"
-                className="max-w-full truncate text-left font-display text-xl leading-none transition hover:text-champagne"
-              >
-                {ledger.name}
-                <svg className="ml-1.5 inline h-3.5 w-3.5 text-champagne/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" />
-                </svg>
-              </button>
-              <p className="mt-1 text-[9px] uppercase tracking-[0.35em] text-champagne">
-                {members.length} member{members.length !== 1 ? "s" : ""}
-                {""} · {""}
-                <span className="font-mono tracking-wider">{ledger.offlineOnly ? "Device only" : ledger.inviteCode}</span>
-              </p>
-            </div>
-          </div>
-          <div className="border-t border-white/10">
-            <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 py-2.5">
-              <span className="truncate text-[10px] uppercase tracking-[0.25em] text-ivory/60">
-                Signed in as {user.name}
-              </span>
-              {/* Balance banner — server-derived, integer paise underneath */}
-              {sync === "Loading" || sync === "Refreshing" ? <span>Checking balance…</span> : balance > 0 ? (
-                <span className="rounded-full border border-sage/50 bg-sage/10 px-4 py-1.5 whitespace-nowrap text-sm tabular-nums text-[#bfe9bf]">
-                  You get back {formatPaise(net)}
-                </span>
+      <header className="z-30 shrink-0 bg-charcoal text-ivory shadow-sm">
+        <div className="mx-auto flex h-[60px] max-w-3xl items-center gap-2 pl-1 pr-3">
+          <button type="button" aria-label="Back to ledgers" onClick={onBack}
+            className="grid size-11 shrink-0 place-items-center rounded-full text-champagne active:bg-white/10">
+            <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
+            </svg>
+          </button>
+          <button type="button" onClick={onMonthlyTotals} title="View monthly totals"
+            className="flex min-h-11 min-w-0 flex-1 flex-col justify-center text-left hover:text-champagne">
+            <span className="flex w-full items-center gap-1 font-display text-lg italic leading-6">
+              <span className="truncate">{ledger.name}</span>
+              <span aria-hidden="true" className="text-sm text-champagne">›</span>
+            </span>
+            <span className="max-w-full truncate text-[10px] uppercase tracking-wider text-champagne">
+              {members.length} member{members.length !== 1 ? "s" : ""} · {" "}
+              <span className="font-mono tracking-wider">{ledger.offlineOnly ? "Device only" : ledger.inviteCode}</span>
+            </span>
+          </button>
+          <div className="flex max-w-[45%] flex-col items-end gap-0.5">
+            <span className="max-w-full truncate text-xs italic text-ivory/75" aria-label={"Signed in as "+user.name}>{user.name}</span>
+            <span className="max-w-full text-right text-sm leading-4 font-semibold tabular-nums">
+              {sync === "Loading" || sync === "Refreshing" ? "Updating…" : balance > 0 ? (
+                <span className="text-[#bfe9bf]">You get back {formatPaise(net)}</span>
               ) : balance < 0 ? (
-                <span className="rounded-full border border-wine/50 bg-wine/10 px-4 py-1.5 whitespace-nowrap text-sm tabular-nums text-[#ffbdb5]">
-                  You owe {formatPaise(-net)}
-                </span>
+                <span className="text-[#ffbdb5]">You owe {formatPaise(-net)}</span>
               ) : (
-                <span className="rounded-full border border-gold/50 bg-gold/10 px-4 py-1.5 text-sm text-gold">
-                  {view.isSettled ? "Perfectly settled" : "Net zero · check payments"}
-                </span>
+                <span className="text-champagne">{view.isSettled ? "Perfectly settled" : "Net zero · check payments"}</span>
               )}
-            </div>
+            </span>
           </div>
         </div>
       </header>

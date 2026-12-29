@@ -1,9 +1,10 @@
 import { Router } from "express";
 import { randomBytes, randomUUID, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { query } from "../db.js";
+import { getPool, schemaName } from "../db.js";
 
 const router = Router();
+const schema = schemaName();
 const derive = promisify(scrypt);
 const digest = value => createHash("sha256").update(value).digest("hex");
 const route = fn => (req, res, next) => fn(req, res, next).catch(next);
@@ -27,18 +28,26 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
   }
   const login = name.trim().normalize("NFKC").toLowerCase();
   const signup = req.path.toLowerCase().replace(/\/$/, "") === "/auth/signup";
-  const existing = (await query(
-    "SELECT id, name, color, salt, password_hash FROM users WHERE login_name=$1 AND NOT is_deleted", [login]
+  const existing = signup ? null : (await getPool().query(
+    `SELECT id, name, color, salt, password_hash FROM ${schema}.users WHERE login_name=$1 AND NOT is_deleted`, [login]
   )).rows[0];
   const salt = existing?.salt || randomBytes(16).toString("hex");
   const key = await derive(password, salt, 64, { N: 131072, r: 8, p: 1, maxmem: 192 * 1024 ** 2 });
+  const token = randomBytes(32).toString("hex");
   let user;
   if (signup) {
     const palette = ["#38699f", "#7b4b94", "#4a8c52", "#b0413e", "#7a5230"];
     const color = palette[randomBytes(1)[0] % palette.length];
-    const created = await query(
-      "INSERT INTO users(id,login_name,name,color,salt,password_hash,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(login_name) DO NOTHING RETURNING id,name,color",
-      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now()]
+    // The account and first session either both commit or neither does.
+    const created = await getPool().query(
+      `WITH account AS (
+         INSERT INTO ${schema}.users(id,login_name,name,color,salt,password_hash,created_at,updated_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(login_name) DO NOTHING RETURNING id,name,color
+       ), session AS (
+         INSERT INTO ${schema}.login_sessions SELECT $8,id,now()+interval '7 days' FROM account
+       )
+       SELECT * FROM account`,
+      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now(), digest(token)]
     );
     user = created.rows[0];
     if (!user) return res.status(409).json({ error: "name_taken" });
@@ -47,10 +56,12 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
       return res.status(401).json({ error: "incorrect" });
     }
     user = { id: existing.id, name: existing.name, color: existing.color };
+    await getPool().query(
+      `WITH expired AS (DELETE FROM ${schema}.login_sessions WHERE expires_at <= now())
+       INSERT INTO ${schema}.login_sessions VALUES ($1,$2,now()+interval '7 days')`,
+      [digest(token), user.id]
+    );
   }
-  const token = randomBytes(32).toString("hex");
-  await query("DELETE FROM login_sessions WHERE expires_at <= now()");
-  await query("INSERT INTO login_sessions VALUES ($1,$2,now()+interval '7 days')", [digest(token), user.id]);
   res.json({ user, token });
 }));
 
@@ -58,8 +69,8 @@ router.use(route(async (req, res, next) => {
   const token = req.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
   if (token) {
     req.sessionDigest = digest(token);
-    req.user = (await query(
-      "SELECT u.id, u.name, u.color FROM users u JOIN login_sessions s ON s.user_id=u.id WHERE digest=$1 AND expires_at>now() AND NOT u.is_deleted",
+    req.user = (await getPool().query(
+      `SELECT u.id, u.name, u.color FROM ${schema}.users u JOIN ${schema}.login_sessions s ON s.user_id=u.id WHERE digest=$1 AND expires_at>now() AND NOT u.is_deleted`,
       [req.sessionDigest]
     )).rows[0];
   }
@@ -68,16 +79,16 @@ router.use(route(async (req, res, next) => {
 }));
 
 router.post("/auth/logout", route(async (req, res) => {
-  await query("DELETE FROM login_sessions WHERE digest=$1", [req.sessionDigest]);
+  await getPool().query(`DELETE FROM ${schema}.login_sessions WHERE digest=$1`, [req.sessionDigest]);
   res.sendStatus(204);
 }));
 
 router.get("/me/rooms", route(async (req, res) => {
-  const rooms = await query(
+  const rooms = await getPool().query(
     `SELECT r.id,r.name,r.invite_code AS "inviteCode",r.created_by AS "createdBy",
             r.created_at AS "createdAt",r.is_deleted AS deleted,
-            ARRAY(SELECT user_id FROM room_members WHERE room_id=r.id AND NOT is_deleted ORDER BY joined_at) AS "memberIds"
-     FROM rooms r JOIN room_members m ON m.room_id=r.id
+            ARRAY(SELECT user_id FROM ${schema}.room_members WHERE room_id=r.id AND NOT is_deleted ORDER BY joined_at) AS "memberIds"
+     FROM ${schema}.rooms r JOIN ${schema}.room_members m ON m.room_id=r.id
      WHERE m.user_id=$1 AND (NOT m.is_deleted OR r.is_deleted) ORDER BY r.created_at DESC`,
     [req.user.id]
   );
@@ -90,7 +101,7 @@ router.use("/rooms/:id", route(async (req, res, next) => {
   if (["create","join"].includes(id)) return next();
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))
     return res.status(404).json({ error: "invalid_room" });
-  const members = (await query("SELECT user_id FROM room_members WHERE room_id=$1 AND NOT is_deleted", [id])).rows.map(m => m.user_id);
+  const members = (await getPool().query(`SELECT user_id FROM ${schema}.room_members WHERE room_id=$1 AND NOT is_deleted`, [id])).rows.map(m => m.user_id);
   const denied = () => res.status(403).json({ error: "membership_required" });
   if (!members.includes(req.user.id)) return denied();
   const data = req.body ?? {};

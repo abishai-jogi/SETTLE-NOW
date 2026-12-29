@@ -2,7 +2,7 @@ import {outstandingPaise,hasClaim} from "../lib/outstanding.js";
 import {openClaims} from "./upi.js";
 import { replay, enqueue, afterCommit } from "../delivery.js";
 import { Router } from "express";
-import { query, withTransaction } from "../db.js";
+import { query, withTransaction, getPool, schemaName } from "../db.js";
 import { allocate } from "../lib/splitEngine.js";
 import { toPaise } from "../lib/money.js";
 import crypto from "node:crypto";
@@ -34,22 +34,17 @@ router.post("/rooms/create", async (req, res) => {
     const ledgerId = crypto.randomUUID();
     const inviteCode = generateInviteCode();
 
-    await withTransaction(async client => {
-      await client.query(
-        `INSERT INTO rooms (id, name, invite_code, created_by, created_at, updated_at, is_deleted)
-         VALUES ($1, $2, $3, $4, $5, $5, FALSE)`,
-        [ledgerId, name.trim(), inviteCode, dbUserId, now]
-      );
-
-      await client.query(
-        `INSERT INTO room_members (room_id, user_id, joined_at, is_deleted)
-         VALUES ($1, $2, $3, FALSE)
-         ON CONFLICT (room_id, user_id) DO UPDATE SET is_deleted = FALSE`,
-        [ledgerId, dbUserId, now]
-      );
-    });
-
-
+    const schema = schemaName();
+    // A single statement keeps room creation and creator membership atomic.
+    await getPool().query(
+      `WITH created AS (
+        INSERT INTO ${schema}.rooms (id, name, invite_code, created_by, created_at, updated_at, is_deleted)
+        VALUES ($1,$2,$3,$4,$5,$5,FALSE) RETURNING id, created_by, created_at
+      )
+      INSERT INTO ${schema}.room_members (room_id,user_id,joined_at,is_deleted)
+      SELECT id,created_by,created_at,FALSE FROM created`,
+      [ledgerId, name.trim(), inviteCode, dbUserId, now]
+    );
 
     res.json({
       ledger: {

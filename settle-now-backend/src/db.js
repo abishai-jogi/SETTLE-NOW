@@ -37,6 +37,11 @@ export function getPool() {
     return pool;
 }
 
+// Schema-qualified statements work through the transaction pooler in one round trip.
+export function schemaName() {
+    return usesPrivateSchema() ? "settle_now" : "public";
+}
+
 export async function query(text, params) {
     if (usesPrivateSchema()) return withTransaction(client => client.query(text, params));
     return getPool().query(text, params);
@@ -49,8 +54,7 @@ export async function query(text, params) {
 export async function withTransaction(fn) {
     const client = await getPool().connect();
     try {
-        await client.query("BEGIN");
-        if (usesPrivateSchema()) await client.query("SET LOCAL search_path TO settle_now");
+        await client.query(usesPrivateSchema() ? "BEGIN; SET LOCAL search_path TO settle_now" : "BEGIN");
         const result = await fn(client);
         await client.query("COMMIT");
         return result;
