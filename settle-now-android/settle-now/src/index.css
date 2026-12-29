@@ -1,5 +1,32 @@
 @import "tailwindcss";
 
+/* Outside React so room navigation never replays the launch. */
+.launch {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  background-color: var(--color-parchment);
+  animation: launch-exit 260ms 920ms ease-in forwards;
+}
+.app-wordmark {
+  @apply font-display text-5xl text-charcoal sm:text-6xl;
+}
+.launch .app-wordmark {
+  animation: launch-title 520ms ease-out both;
+}
+.launch .gold-hairline {
+  animation: launch-rule 480ms 280ms ease-out both;
+}
+@keyframes launch-title { from { opacity: 0; transform: translateY(8px); } }
+@keyframes launch-rule { from { transform: scaleX(0); } }
+@keyframes launch-exit { to { opacity: 0; visibility: hidden; } }
+body:focus-within .launch { display: none; }
+@media (prefers-reduced-motion: reduce) { .launch { display: none; } }
+
 @theme {
   --font-display: "Playfair Display", Georgia, "Times New Roman", serif;
   --font-body: "EB Garamond", Georgia, "Times New Roman", serif;

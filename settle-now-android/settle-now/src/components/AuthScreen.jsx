@@ -6,8 +6,8 @@ import { tint } from "../lib/format.js";
 function Wordmark() {
   return (
     <div className="text-center">
-      <p className="text-[10px] uppercase tracking-[0.5em] text-gold">Est. 2026</p>
-      <h1 className="mt-4 font-display text-5xl text-charcoal sm:text-6xl">Settle Now</h1>
+        <img src="/icon-192.png" alt="" width="56" height="56" className="mx-auto rounded-2xl shadow-sm" />
+      <h1 className="mt-4 app-wordmark">Settle Now</h1>
       <div className="gold-hairline mx-auto my-6 w-44" />
       <p className="text-lg italic text-faded">A quiet ledger for whoever shares the house.</p>
     </div>

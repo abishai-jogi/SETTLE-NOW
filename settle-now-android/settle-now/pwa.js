@@ -9,7 +9,7 @@ export default function pwa() {
       const hash = createHash("sha256").update(worker);
       const files = Object.keys(bundle).filter(f => f === "index.html" || f.startsWith("assets/"));
       for (const f of files) hash.update(bundle[f].code ?? bundle[f].source);
-      for (const f of readdirSync("public").filter(f => /^(icon-\d+.png|mark.svg|manifest.webmanifest)$/.test(f))) {
+      for (const f of readdirSync("public").filter(f => /^(icon-\d+\.png|manifest\.webmanifest)$/.test(f))) {
         hash.update(readFileSync("public/"+f));
         files.push(f);
       }
