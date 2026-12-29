@@ -10,7 +10,9 @@
     "test": "node test/splitEngine.test.mjs"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
     "express": "^4.21.2",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "web-push": "^4.0.0"
   }
 }

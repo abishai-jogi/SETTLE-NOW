@@ -106,9 +106,7 @@ export default function StatsDrawer({ open, onClose, userId, members, bills, onC
             <p className="text-[10px] italic leading-relaxed text-faded">
               Week = trailing 7 days &middot; Month = trailing 30 days. Net is
               your settlement position against the group. Each bill uses the
-              split recorded with it — equal, exact amounts, percentages or
-              weights — and only the members picked for that bill; the payer
-              can be excluded entirely.
+              split and participants recorded with it. The payer can be excluded.
             </p>
           </div>
 

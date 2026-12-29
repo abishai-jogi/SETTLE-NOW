@@ -37,7 +37,7 @@ export function normalizeBill(b) {
   } else if (Array.isArray(b.shares) && b.shares.length > 0 && splitType !== "EQUAL") {
     shares = b.shares.map((s) => ({ user_id: s.userId ?? s.user_id, share_paise: toPaise(s.amount ?? 0) }));
   } else {
-    const r = allocate({ amountPaise: amount_paise, userIds: participants, type: splitType });
+    const r = allocate({ amountPaise: amount_paise, userIds: participants, type: splitType, wholeRupees: false });
     if (!r.ok) return null;
     shares = r.shares;
   }

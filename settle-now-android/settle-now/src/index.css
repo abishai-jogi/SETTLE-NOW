@@ -95,3 +95,20 @@ body {
 .pop-in {
   animation: pop-in 0.25s ease-out both;
 }
+
+#root {
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+button { touch-action: manipulation; }
+button:focus-visible, input:focus-visible { outline: 2px solid #ac8548; outline-offset: 2px; }
+@media (pointer: coarse) {
+  input, textarea { font-size: max(16px, 1em); }
+  button:not([class*="absolute"]) { min-height: 44px; }
+}
+dialog[open] { max-height: calc(100dvh - 2rem); overflow-y:auto; }
+.entry-focus { animation: reveal-entry 2.4s ease-out; }
+@keyframes reveal-entry { from { background: #cdb38790; } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}

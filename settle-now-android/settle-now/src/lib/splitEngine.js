@@ -28,7 +28,7 @@ const isNonNegSafeInt = (n) =>
  * @returns {{ok: true, shares: Array<{user_id: string, share_paise: number}>}
  *          | {ok: false, code: string, message: string}}
  */
-export function allocate({ amountPaise, userIds, type = "EQUAL", shares }) {
+export function allocate({ amountPaise, userIds, type = "EQUAL", shares, wholeRupees = true }) {
   // ── input validation ────────────────────────────────────────────────────
   if (!isNonNegSafeInt(amountPaise)) return fail("INVALID_AMOUNT", "amount must be a non-negative safe integer (paise)");
   if (!Array.isArray(userIds) || userIds.length === 0) return fail("NO_PARTICIPANTS", "at least one participant is required");
@@ -47,14 +47,17 @@ export function allocate({ amountPaise, userIds, type = "EQUAL", shares }) {
 
   const sortedIds = [...userIds].sort();
 
-  // ── EQUAL — current production rule, preserved exactly ─────────────────
+  // Divide whole-rupee bills in rupees and return canonical paise.
+  // Fractional bills and previously recorded splits retain paise precision.
+  const unit = wholeRupees && amountPaise % 100 === 0 && (t === "EQUAL" || t === "SHARES") ? 100 : 1;
+  const units = amountPaise / unit;
   if (t === "EQUAL") {
     const n = sortedIds.length;
-    const base = Math.floor(amountPaise / n);
-    const remainder = amountPaise % n;
+    const base = Math.floor(units / n);
+    const remainder = units % n;
     const out = sortedIds.map((user_id, i) => ({
       user_id,
-      share_paise: base + (i < remainder ? 1 : 0),
+      share_paise: unit * (base + (i < remainder ? 1 : 0)),
     }));
     return { ok: true, shares: out };
   }
@@ -133,19 +136,19 @@ export function allocate({ amountPaise, userIds, type = "EQUAL", shares }) {
   }
 
   // floor(quota_i) via integer division
-  const base = numerators.map((num) => Math.floor((amountPaise * num) / denominator));
-  let leftover = amountPaise;
+  const base = numerators.map((num) => Math.floor((units * num) / denominator));
+  let leftover = units;
   for (const b of base) leftover -= b;
-  // leftover ∈ [0, n) by construction (Σquota == amountPaise exactly).
+  // leftover ∈ [0, n) by construction (Σquota == units exactly).
 
-  // Fractional remainder of each quota: (amountPaise * num_i) % denominator.
-  // Distribute leftover 1 paise at a time, largest fractional remainder first;
+  // Fractional remainder of each quota: (units * num_i) % denominator.
+  // Distribute leftover one unit at a time, largest fractional remainder first;
   // tie-break by lexicographic user_id so the result is deterministic.
   const order = shareIds
     .map((user_id, i) => ({
       user_id,
       i,
-      rem: (amountPaise * numerators[i]) % denominator,
+      rem: (units * numerators[i]) % denominator,
     }))
     .sort((x, y) => y.rem - x.rem || (x.user_id < y.user_id ? -1 : x.user_id > y.user_id ? 1 : 0));
 
@@ -156,7 +159,7 @@ export function allocate({ amountPaise, userIds, type = "EQUAL", shares }) {
 
   const sharesOut = shareIds.map((user_id, i) => ({
     user_id,
-    share_paise: base[i] + (extra.get(user_id) || 0),
+    share_paise: unit * (base[i] + (extra.get(user_id) || 0)),
   }));
 
   // Self-check of the hard invariant (defensive; should be impossible to trip).

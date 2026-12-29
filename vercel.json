@@ -1,0 +1,30 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --prefix settle-now-backend && npm ci --prefix settle-now-android/settle-now",
+  "buildCommand": "VITE_API_BASE= VITE_STORAGE_NAMESPACE=supabase-v1 npm run build --prefix settle-now-android/settle-now",
+  "outputDirectory": "settle-now-android/settle-now/dist",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api/settle"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/reminders",
+      "schedule": "0 12 * * *"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache"
+        }
+      ]
+    }
+  ]
+}

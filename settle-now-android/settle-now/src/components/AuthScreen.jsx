@@ -31,7 +31,9 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
     setError("");
   };
 
-  const submit = (e) => {
+  const [busy, setBusy] = useState(false);
+  const [device, setDevice] = useState(false);
+  const submit = async (e) => {
     e.preventDefault();
     setError("");
     const n = name.trim();
@@ -39,30 +41,37 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
       setError("Please fill in both fields.");
       return;
     }
-    if (password.length < 4) {
-      setError("Password must be at least 4 characters.");
+    if (password.length < (device && mode === "login" ? 4 : 8)) {
+      setError("Use at least 8 characters for shared accounts.");
       return;
     }
-    if (mode === "signup") {
-      const member = onCreate(n, password);
-      if (!member) {
-        setError("That name is already taken.");
-        return;
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (mode === "signup") {
+        const member = await onCreate(n, password);
+        if (!member) {
+          setError("That name is already taken.");
+          return;
+        }
+        setPassword("");
+        setWelcome(member);
+      } else {
+        const member = await onAuthenticate(n, password, device);
+        if (!member) {
+          setError("Name or password is incorrect.");
+          return;
+        }
+        setPassword("");
+        onSelect(member.id);
       }
-      setPassword("");
-      setWelcome(member);
-    } else {
-      const member = onAuthenticate(n, password);
-      if (!member) {
-        setError("Name or password is incorrect.");
-        return;
-      }
-      setPassword("");
-      onSelect(member.id);
-    }
+    } catch {
+      setError("Account service unavailable. Check your connection and try again.");
+    } finally { setBusy(false); }
   };
 
   const handleAccountClick = (member) => {
+    setDevice(true);
     setName(member.name);
     setMode("login");
     setError("");
@@ -125,12 +134,19 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
               ))}
             </div>
 
+            {mode === "login" && members.length > 0 && (
+              <label className="mt-4 flex gap-2 text-sm">
+                <input type="checkbox" checked={device} onChange={e => setDevice(e.target.checked)} />
+                Open a previous device-only account
+              </label>
+            )}
             <form onSubmit={submit} className="mt-8 space-y-5">
               <div className="space-y-2">
                 <label htmlFor="auth-name" className="text-[10px] uppercase tracking-[0.25em] text-faded">
                   Name
                 </label>
                 <input
+                  maxLength={60}
                   id="auth-name"
                   autoComplete={mode === "login" ? "username" : "off"}
                   value={name}
@@ -144,6 +160,7 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
                   Password
                 </label>
                 <input
+                  maxLength={256}
                   id="auth-password"
                   type="password"
                   autoComplete={mode === "login" ? "current-password" : "new-password"}
@@ -157,16 +174,16 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
               {error && <p className="text-center text-sm italic text-wine">{error}</p>}
 
               <button
+                disabled={busy}
                 type="submit"
                 className="w-full rounded-lg bg-charcoal py-3.5 text-xs font-semibold uppercase tracking-[0.25em] text-ivory shadow transition enabled:hover:bg-black enabled:active:scale-[0.99]"
               >
-                {mode === "login" ? "Sign in" : "Create account"}
+                {busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
               </button>
             </form>
 
             <p className="mt-6 text-center text-[11px] italic leading-relaxed text-faded">
-              Credentials never leave this device — passwords are hashed and kept
-              in local storage only.
+              Shared accounts work across devices. Previous device-only accounts stay on this browser.
             </p>
           </>
         )}

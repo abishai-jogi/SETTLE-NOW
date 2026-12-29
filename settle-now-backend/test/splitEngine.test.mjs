@@ -19,20 +19,20 @@ const sharesOf = (r) => r.shares.map((s) => s.share_paise);
 const idsOf = (r) => r.shares.map((s) => s.user_id);
 const sum = (r) => sharesOf(r).reduce((a, b) => a + b, 0);
 
-/* ── Case 1: EQUAL 10000 / 3 → [3334, 3333, 3333], remainder to lex-first ── */
+/* ── Case 1: EQUAL 10000 / 3 → [3400, 3300, 3300], remainder to lex-first ── */
 test("1. EQUAL 10000/3 → remainder to lexicographically first id", () => {
   const r = allocate({ amountPaise: 10000, userIds: ["u1", "u2", "u3"], type: "EQUAL" });
   assert.equal(r.ok, true);
-  assert.deepEqual(sharesOf(r), [3334, 3333, 3333]);
+  assert.deepEqual(sharesOf(r), [3400, 3300, 3300]);
   assert.deepEqual(idsOf(r), ["u1", "u2", "u3"]); // sorted
   assert.equal(sum(r), 10000);
 });
 
-/* ── Case 2: EQUAL 100 / 3 → [34, 33, 33] ────────────────────────────────── */
-test("2. EQUAL 100/3 → [34, 33, 33]", () => {
+/* ── Case 2: EQUAL 100 / 3 → [100, 0, 0] ────────────────────────────────── */
+test("2. EQUAL 100/3 → [100, 0, 0]", () => {
   const r = allocate({ amountPaise: 100, userIds: ["u1", "u2", "u3"], type: "EQUAL" });
   assert.equal(r.ok, true);
-  assert.deepEqual(sharesOf(r), [34, 33, 33]);
+  assert.deepEqual(sharesOf(r), [100, 0, 0]);
   assert.equal(sum(r), 100);
 });
 
@@ -273,6 +273,16 @@ test("payer not participating is just a participant list change", () => {
   assert.equal(r.ok, true);
   assert.equal(sum(r), 100000);
   assert.deepEqual(sharesOf(r), [25000, 25000, 25000, 25000]);
+});
+
+test("whole-rupee weighted shares retain the exact total", () => {
+  const userIds = ["a","b","c"];
+  for (let rupees = 1; rupees <= 200; rupees++) {
+    const shares = userIds.map((user_id,i) => ({user_id,weight:[1,2,1.5][i]}));
+    const result = allocate({amountPaise:rupees*100, userIds, type:"SHARES", shares});
+    assert.equal(sum(result),rupees*100);
+    assert.ok(sharesOf(result).every(p => p % 100 === 0));
+  }
 });
 
 /* ── summary ─────────────────────────────────────────────────────────────── */

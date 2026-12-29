@@ -28,6 +28,7 @@ if (!dbUrl || !/_test([0-9]*)$/.test(dbName)) {
   process.exit(1);
 }
 process.env.DATABASE_URL = dbUrl;
+for (const key of ["VAPID_PUBLIC_KEY","VAPID_PRIVATE_KEY","CRON_SECRET"]) delete process.env[key];
 
 const { query, getPool } = await import("../src/db.js");
 const { default: app } = await import("../src/app.js");
@@ -40,6 +41,8 @@ const { fileURLToPath } = await import("node:url");
 const here = path.dirname(fileURLToPath(import.meta.url));
 await query(fs.readFileSync(path.join(here, "..", "db", "schema.sql"), "utf8"));
 await query(fs.readFileSync(path.join(here, "..", "migrations", "002_split_settlement.sql"), "utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","003_delivery.sql"),"utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","004_upi.sql"),"utf8"));
 await query("TRUNCATE conflict_log, settlements, expense_participants, expenses, room_members, rooms, users CASCADE");
 
 // ── HTTP harness ──
@@ -48,10 +51,11 @@ await new Promise((r) => server.once("listening", r));
 const PORT = server.address().port;
 const BASE = `http://127.0.0.1:${PORT}/api`;
 
-async function api(method, url, body) {
+const tokens = new Map();
+async function api(method, url, body, token = tokens.get(body?.paid_by || body?.from_user || bob)) {
   const res = await fetch(`${BASE}${url}`, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await res.json().catch(() => ({}));
@@ -84,6 +88,9 @@ await query(
   [room, now, alice]
 );
 for (const u of [alice, bob, carol, dave]) {
+  const token = crypto.randomBytes(32).toString("hex");
+  tokens.set(u, token);
+  await query("INSERT INTO login_sessions VALUES ($1,$2,now()+interval '1 hour')", [crypto.createHash("sha256").update(token).digest("hex"), u]);
   await query(`INSERT INTO room_members (room_id, user_id, joined_at) VALUES ($1,$2,$3)`, [room, u, now]);
 }
 
@@ -257,6 +264,12 @@ await test("17. expenses and balances agree on a mixed-split fixture", async () 
 
 /* ── 15. settlement lifecycle: PENDING → COMPLETED clears flag; VOID restores ── */
 await test("15. lifecycle: PENDING reduces balance + flags; COMPLETED clears flag; VOID restores", async () => {
+  // Establish an actual debt independent of the preceding split fixtures.
+  const fronted = await api("POST", "/rooms/" + room + "/expenses", {
+    expense_id: uuid(), paid_by: alice, amount_paise: 200000,
+    participant_ids: [bob], payer_participates: false,
+  });
+  assert.equal(fronted.status, 200);
   // capture the pre-settlement net difference as the VOID-restore baseline
   const pre = await api("GET", `/rooms/${room}/balances`);
   const baseline = pre.body.nets[alice] - pre.body.nets[bob];
@@ -267,15 +280,16 @@ await test("15. lifecycle: PENDING reduces balance + flags; COMPLETED clears fla
     to_user: alice,
     amount_paise: 5000,
     status: "PENDING",
-    method: "UPI",
-    note: "sent via UPI",
+    method: "CASH",
+    note: "cash",
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const sid = r.body.settlement_id;
 
   // bob owes alice 5000 less, partially_settled both
   let b = await api("GET", `/rooms/${room}/balances`);
-  assert.equal(b.body.nets[bob] - b.body.nets[alice] > 0, true, "pending settlement must shift nets");
+  assert.equal(b.body.nets[bob], pre.body.nets[bob] + 5000);
+  assert.equal(b.body.nets[alice], pre.body.nets[alice] - 5000);
   const beforePending = b.body.nets[alice] - b.body.nets[bob];
   assert.equal(b.body.flags[bob].partially_settled, true);
   assert.equal(b.body.flags[alice].partially_settled, true);
@@ -349,6 +363,202 @@ await test("GET settlements returns status/method/note and paise", async () => {
     assert.ok(["UPI", "CASH", "OTHER"].includes(s.method));
     assert.ok(Number.isSafeInteger(s.amount_paise));
   }
+});
+
+await test("shared login, room access, clear protection, deletion and logout", async () => {
+  const credentials = {name: "Sam", password: "test passphrase"};
+  const create = await api("POST", "/auth/signup", credentials, null);
+  assert.equal(create.status, 200);
+  const { token, user } = create.body;
+  assert.equal((await api("POST", "/auth/signup", credentials, null)).status, 409);
+  assert.equal((await api("POST", "/auth/login", {...credentials,password:"wrong password"}, null)).status, 401);
+  assert.equal((await api("GET", "/rooms/" + room, null, null)).status, 401);
+  assert.equal((await api("GET", "/rooms/" + room, null, token)).status, 403);
+  const own = (await api("POST", "/rooms/create", {name:"Flat"}, token)).body.ledger;
+  assert.equal(own.created_by, user.id);
+  const path = "/rooms/" + own.id;
+  assert.equal((await api("POST", "/rooms/join", {invite_code:own.invite_code.toLowerCase()})).status, 200);
+  assert.equal((await api("DELETE", path, {user_id:user.id})).status, 403);
+  assert.equal((await api("DELETE", path + "/expenses")).status, 404);
+  const bill = {expense_id:uuid(), paid_by:user.id, amount_paise:1000, participant_ids:[user.id,bob]};
+  assert.equal((await api("POST",path+"/expenses",bill,token)).status,200);
+  // Only the debtor can record this pair's payment, even if both are members.
+  const payment = {settlement_id:uuid(),from_user:bob,to_user:user.id,amount_paise:500};
+  assert.equal((await api("POST",path+"/settlements",payment,token)).status,403);
+  assert.equal((await api("POST",path+"/settlements",{...payment,from_user:user.id,to_user:bob},token)).status,409);
+  assert.equal((await api("POST",path+"/settlements",{...payment,amount_paise:501})).status,409);
+  assert.equal((await api("POST",path+"/settlements",{...payment,amount_paise:0})).status,400);
+  assert.equal((await api("GET",path+"/balances")).body.nets[bob],-500);
+  const settle = () => api("POST",path+"/settlements",{settlement_id:uuid(),from_user:bob,to_user:user.id,amount_paise:500});
+  const results = await Promise.all([settle(),settle()]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await api("GET",path+"/balances")).body.nets[bob],0);
+  assert.equal((await api("POST", path + "/expenses", {paid_by:user.id,participant_ids:[bob]},tokens.get(bob))).status, 403);
+  const other = (await api("POST", "/auth/login", credentials, null)).body;
+  assert.equal(other.user.id, user.id);
+  assert.equal((await api("GET","/me/rooms",null,other.token)).body.rooms[0].id, own.id);
+  assert.equal((await api("DELETE",path,{},token)).status, 200);
+  assert.equal((await api("GET","/me/rooms",null,other.token)).body.rooms[0].deleted,true);
+  assert.equal((await api("POST","/auth/logout",{},token)).status,204);
+  assert.equal((await api("GET","/me/rooms",null,token)).status,401);
+});
+
+await test("Supabase verifies TLS even if the URL requests insecure mode", async () => {
+  const {connectionOptions}=await import("../src/db.js");
+  const opts=connectionOptions("postgresql://postgres@sample.pooler.supabase.com:6543/postgres?sslmode=disable");
+  assert.equal(opts.ssl.rejectUnauthorized,true);
+  assert.ok(!opts.connectionString.includes("sslmode"));
+});
+
+await test("Five roommates, idempotency, authorization, outbox and reminders",async ()=>{
+  const {drain,reminders}=await import("../src/delivery.js");
+  const {generateVAPIDKeys,generateRequestDetails}=await import("web-push");
+  const people=[alice,bob,carol,dave];
+  const created=(await api("POST","/rooms/create",{name:"House"},tokens.get(alice))).body.ledger;
+  const path="/rooms/"+created.id;
+  const fifth=(await api("POST","/auth/signup",{name:"Eve",password:uuid()},null)).body;
+  people.push(fifth.user.id);
+  tokens.set(fifth.user.id,fifth.token);
+  assert.equal((await api("GET",path+"/snapshot",null,fifth.token)).status,403);
+  for(const person of people.slice(1)) {
+    assert.equal((await api("POST","/rooms/join",{invite_code:created.invite_code},tokens.get(person))).status,200);
+  }
+  const keys=generateVAPIDKeys();
+  const device={endpoint:"https://fcm.googleapis.com/fcm/send/"+uuid(),keys:{p256dh:keys.publicKey,auth:crypto.randomBytes(16).toString("base64url")}};
+  const signing=generateVAPIDKeys();
+  const encrypted=generateRequestDetails(device,"private test",{
+    vapidDetails:{...signing,subject:"mailto:test@example.org"},timeout:6000,TTL:3600
+  });
+  assert.equal(encrypted.body.includes("private test"),false);
+  assert.ok(encrypted.headers.Authorization);
+  assert.equal((await api("GET","/reminders")).status,401);
+  assert.equal((await api("POST","/push/enable",{...device,endpoint:"http://localhost"})).status,400);
+  Object.assign(process.env,{VAPID_PUBLIC_KEY:keys.publicKey,VAPID_PRIVATE_KEY:keys.privateKey,VAPID_SUBJECT:"mailto:test@example.org"});
+  for(const person of people){
+    device.endpoint="https://fcm.googleapis.com/fcm/send/"+person;
+    assert.equal((await api("POST","/push/enable",device,tokens.get(person))).status,204);
+  }
+  delete process.env.VAPID_PRIVATE_KEY; // Capture delivery locally, never contact a provider.
+  const expense={expense_id:uuid(),paid_by:alice,amount_paise:50000,participant_ids:people};
+  const post=b=>api("POST",path+"/expenses",b);
+  assert.equal((await post({...expense,amount_paise:true})).status,422);
+  const [first,retry]=await Promise.all([post(expense),post(expense)]);
+  assert.equal(first.status,200);
+  assert.deepEqual(first.body,retry.body);
+  assert.deepEqual(first.body.shares.map(s=>s.share_paise),Array(5).fill(10000));
+  assert.equal((await post({...expense,amount_paise:12300})).status,409);
+  const pay={settlement_id:uuid(),from_user:bob,to_user:alice,amount_paise:4000};
+  const payment=b=>api("POST",path+"/settlements",b);
+  assert.equal((await api("POST",path+"/settlements",pay,tokens.get(carol))).status,403);
+  assert.equal((await payment({...pay,amount_paise:10001})).status,409);
+  assert.equal((await payment(pay)).status,200);
+  assert.equal((await payment(pay)).status,200);
+  const snap=async person=>(await api("GET",path+"/snapshot",null,tokens.get(person))).body;
+  assert.equal((await snap(alice)).balances.nets[bob],-6000);
+  const rest={...pay,settlement_id:uuid(),amount_paise:6000};
+  assert.equal((await payment(rest)).status,200);
+  assert.equal((await payment(rest)).status,200);
+  for(const person of people){
+    const state=await snap(person);
+    assert.equal(state.bills.length,1);
+    assert.equal(state.settlements.length,2);
+    assert.deepEqual(people.map(id=>state.balances.nets[id]),[30000,0,-10000,-10000,-10000]);
+  }
+  const sent=[];
+  const capture=async (sub,payload)=>{
+    sent.push([sub.endpoint.split("/").pop(),JSON.parse(payload).kind]);
+    assert.ok(!payload.includes("50000"));
+  };
+  await Promise.all([drain(capture),drain(capture)]);
+  await drain(capture);
+  for(const kind of ["expense","partial","cleared"]){
+    assert.deepEqual(sent.filter(x=>x[1]===kind).map(x=>x[0]).sort(),
+      (kind==="expense"?people.slice(1):[alice,bob]).sort());
+  }
+  assert.equal(sent.length,8);
+  await query("UPDATE expenses SET created_at=created_at-90000000 WHERE id=$1",[expense.expense_id]);
+  await reminders(); await reminders();
+  await drain(capture);
+  assert.deepEqual(sent.filter(x=>x[1]==="reminder").map(x=>x[0]).sort(),people.slice(2).sort());
+  const thirds=await post({...expense,expense_id:uuid(),participant_ids:people.slice(0,3),amount_paise:10000});
+  assert.deepEqual(thirds.body.shares.map(s=>s.share_paise).sort(),[3300,3300,3400]);
+  await drain(async()=>{throw Object.assign(new Error(),{statusCode:410});});
+  assert.equal((await snap(bob)).bills.length,2);
+});
+
+await test("UPI profile privacy, claim races, recipient-only receipt and payment invariants",async()=>{
+  const act=(person,method,url,data)=>api(method,url,data,tokens.get(person));
+  for(const user of [alice,bob]) {
+    await query("DELETE FROM push_devices WHERE session_digest IN (SELECT digest FROM login_sessions WHERE user_id=$1)",[user]);
+    await query("INSERT INTO push_devices(session_digest,endpoint,keys) SELECT digest,$2,'{}' FROM login_sessions WHERE user_id=$1 LIMIT 1",[user,"https://example.invalid/"+user]);
+  }
+  const profile=vpa=>act(alice,"PUT","/me/upi",{vpa});
+  for(const value of ["wrong","abc@@bank","test@bank&am=1","abc @bank",null,123])
+    assert.equal((await profile(value)).status,422);
+  assert.equal((await profile("fake.one@demo")).status,200);
+  const created=(await act(alice,"POST","/rooms/create",{name:"QA UPI"})).body.ledger;
+  const room="/rooms/"+created.id;
+  const address=()=>act(bob,"GET",room+"/upi/"+alice);
+  assert.equal((await address()).status,403);
+  for(const user of [bob,carol])
+    assert.equal((await act(user,"POST","/rooms/join",{invite_code:created.invite_code})).status,200);
+  assert.equal((await address()).status,403);
+  const bill=(payer,other,amount_paise)=>act(payer,"POST",room+"/expenses",{
+    expense_id:uuid(),paid_by:payer,amount_paise,participant_ids:[other]});
+  assert.equal((await bill(alice,bob,10000)).status,200);
+  assert.equal((await act(carol,"GET",room+"/upi/"+alice)).status,403);
+  const snap=async person=>(await act(person,"GET",room+"/snapshot")).body;
+  assert.ok(!JSON.stringify(await snap(bob)).includes("fake.one"));
+  const claim={reference:uuid(),recipient:alice,revision:(await address()).body.profile.revision,amountPaise:4000};
+  const send=(fields={})=>act(bob,"POST",room+"/claims",{...claim,...fields});
+  const resolve=(person,state="CONFIRMED")=>act(person,"PATCH",room+"/claims/"+claim.reference,{state});
+  const manual=method=>act(bob,"POST",room+"/settlements",{
+    settlement_id:uuid(),from_user:bob,to_user:alice,amount_paise:4000,method});
+  assert.equal((await manual("UPI")).status,422);
+  await profile("new.id@demo");
+  assert.equal((await send()).status,409);
+  claim.revision=(await address()).body.profile.revision;
+  for(const amountPaise of [0,-1,2.5,"100",10001])
+    assert.ok([409,422].includes((await send({amountPaise})).status));
+  assert.equal((await send()).status,200);
+  assert.equal((await resolve(bob,"CANCELLED")).status,200);
+  assert.equal((await resolve(alice)).status,409);
+  claim.reference=uuid();
+  assert.equal((await send()).status,200);
+  assert.equal((await resolve(alice,"DECLINED")).status,200);
+  claim.reference=uuid();
+  for(const response of await Promise.all([send(),send()])) assert.equal(response.status,200);
+  assert.equal((await send({amountPaise:2000})).status,409);
+  assert.equal((await send({reference:uuid()})).status,409);
+  assert.equal((await manual("CASH")).status,409);
+  assert.equal((await snap(alice)).claims.length,1);
+  assert.equal((await snap(carol)).claims.length,0);
+  assert.equal((await snap(bob)).balances.nets[bob],-10000);
+  assert.equal((await snap(bob)).settlements.length,0);
+  for(const person of [bob,carol,dave]) assert.equal((await resolve(person)).status,403);
+  for(const response of await Promise.all([resolve(alice),resolve(alice)])) assert.equal(response.status,200);
+  assert.equal((await act(bob,"DELETE",room+"/settlements/"+claim.reference)).status,403);
+  for(const user of [bob,alice,carol]){
+    const data=await snap(user);
+    assert.equal(data.settlements.length,1);
+    assert.equal(data.balances.nets[bob],-6000);
+    assert.equal(data.claims.length,0);
+  }
+  const events=await query("SELECT kind FROM push_events WHERE entry_id=$1",[claim.reference]);
+  assert.deepEqual(events.rows.map(e=>e.kind).sort(),["claimed","partial","partial"]);
+  claim.reference=uuid(); claim.amountPaise=6000;
+  assert.equal((await send()).status,200);
+  assert.equal((await bill(bob,alice,1000)).status,200);
+  assert.equal((await resolve(alice)).status,409);
+  assert.equal((await snap(alice)).balances.nets[bob],-5000);
+  assert.equal((await resolve(alice,"DECLINED")).status,200);
+  claim.reference=uuid(); claim.amountPaise=5000;
+  assert.equal((await send()).status,200);
+  assert.equal((await resolve(alice)).status,200);
+  assert.equal((await snap(bob)).balances.nets[bob],0);
+  assert.equal((await address()).status,403);
+  assert.equal((await profile("")).status,200);
+  assert.equal((await act(alice,"GET","/me/upi")).body.vpa,"");
 });
 
 /* ── cleanup ── */

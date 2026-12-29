@@ -1,222 +1,204 @@
-import { useState } from "react";
+import UpiPayment,{paymentError} from "./UpiPayment.jsx";
+import {paymentApi} from "../lib/storage.js";
+import { useEffect, useRef, useState } from "react";
 import { draftMoney } from "../lib/format.js";
-import { formatPaise } from "../lib/money.js";
+import { formatPaise, toPaise } from "../lib/money.js";
 import { buildSettlementView } from "../lib/settlementsView.js";
 import Numpad from "./Numpad.jsx";
 
-/**
- * Settlement overlay — every "you owe" and "you're owed" in one list.
- *
- * Rows come straight from the server's pairwise matrix (integer paise), so
- * they always agree with the balance shown in the header. No tabs, no modes.
- *
- * Clearing a row (partial or total) belongs to the person who OWES: only
- * "You owe" rows are actionable. The "You're owed" side is read-only — what
- * you do about that is between you and them, not a button in your ledger.
- *
- * "Totally cleared" sends the exact outstanding paise for that row rather
- * than a float comparison.
- */
-export default function SettlementOverlay({
-  user,
-  members,
-  balances,          // server derivation: { nets, pairwise, suggestions, statuses, flags }
-  onClose,
-  onRecordSettlement, // ({ from, to, amountPaise }) => void
-}) {
-  const [choosing, setChoosing] = useState(null); // { from, to, amountPaise, other }
-  const [showPayNumpad, setShowPayNumpad] = useState(false);
-  const [payDraft, setPayDraft] = useState("");
-  const canPay = payDraft !== "" && Number.isFinite(Number(payDraft)) && Number(payDraft) > 0;
+const primary = "w-full rounded-lg bg-sage px-4 py-3 text-base font-semibold text-ivory shadow-sm transition active:scale-[0.98]";
+const secondary = "w-full rounded-lg border border-gold/50 bg-ivory px-4 py-3 font-semibold text-charcoal transition active:scale-[0.98]";
 
-  const nameOf = (id) => members.find((m) => m.id === id)?.name || "Unknown";
+function enterDigit(value, key) {
+  if (key === "back") return value.slice(0, -1);
+  if (key === ".") return value.includes(".") ? value : (value || "0") + ".";
+  if (!/^\d$/.test(key)) return value;
+  const next = value === "0" ? key : value + key;
+  return /^\d{1,14}(\.\d{0,2})?$/.test(next) ? next : value;
+}
 
-  // One list of everything outstanding for this person, both directions.
+export default function SettlementOverlay({ room,claims,refresh,user, members, balances, sync, onClose, onRecordSettlement }) {
+  const dialog = useRef(null);
+  const lock = useRef(false);
+  const [issue,setIssue]=useState("");
+  const [acting,setActing]=useState(false);
+  const waiting=id=>claims.some(c=>c.payer===id || c.recipient===id);
+  async function resolve(id,state) {
+    if (lock.current) return;
+    lock.current=true;
+    setActing(true); setIssue("");
+    try {
+      await paymentApi("/rooms/"+room+"/claims/"+id,"PATCH",{state});
+    } catch (error) { setIssue(paymentError(error)); }
+    finally { lock.current=false; setActing(false); refresh(); }
+  }
+  const [step, setStep] = useState("list");
+  const [selected, setSelected] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [paid, setPaid] = useState(0);
   const { iOwe, owedToMe, isSettled } = buildSettlementView(user.id, balances);
+  const nameOf = id => members.find(m => m.id === id)?.name || "Unknown";
+  const current = iOwe.find(row => row.other === selected?.other);
+  const due = current?.amountPaise ?? 0;
+  const amount = toPaise(draft || "0");
+  const changed = selected && (due !== selected.amountPaise || waiting(selected.other));
+  const canPay = amount > 0 && amount < due && sync === "Synced" && !changed;
+  const saving = step === "saving";
 
-  const chooseRow = (t) => {
-    setChoosing(t);
-    setPayDraft("");
-    setShowPayNumpad(false);
+  useEffect(() => {
+    const node = dialog.current;
+    node.showModal();
+    return () => node.close();
+  }, []);
+
+  useEffect(() => {
+    dialog.current.scrollTop = 0;
+    dialog.current.focus({ preventScroll: true });
+  }, [step]);
+
+  const back = () => {
+    if (step === "partial" && !changed) setStep("choice");
+    else {
+      setSelected(null);
+      setDraft("");
+      setStep("list");
+    }
   };
 
-  const recordPart = () => {
-    if (!choosing || !canPay) return;
-    onRecordSettlement({ from: user.id, to: choosing.other, amountPaise: Math.round(Number(payDraft) * 100) });
-    setChoosing(null);
-    setShowPayNumpad(false);
-    setPayDraft("");
-  };
-
-  const recordFull = () => {
-    if (!choosing) return;
-    onRecordSettlement({ from: user.id, to: choosing.other, amountPaise: choosing.amountPaise });
-    setChoosing(null);
-    setPayDraft("");
-  };
-
-  // ── "You owe" row — actionable (you are the payer of this debt) ──
-  const oweRow = ({ other, amountPaise }) => {
-    const isChoosing = choosing?.other === other;
-    return (
-      <div key={`owe-${other}`} className="space-y-1.5">
-        <button
-          type="button"
-          onClick={() => (isChoosing ? setChoosing(null) : chooseRow({ other, amountPaise }))}
-          className="flex w-full items-center gap-3 rounded-lg bg-wine/[0.06] px-3 py-2 text-left transition active:scale-[0.99]"
-        >
-          <span className="min-w-0 flex-1 truncate text-sm text-charcoal">{nameOf(other)}</span>
-          <span className="font-display text-sm font-semibold tabular-nums text-wine">
-            {formatPaise(amountPaise)}
-          </span>
-          <svg className="h-3.5 w-3.5 shrink-0 text-faded" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-            <path strokeLinecap="round" strokeLinejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" />
-          </svg>
-        </button>
-
-        {isChoosing && (
-          <div className="pop-in mx-1 space-y-2 rounded-lg border border-gold/30 bg-ivory p-3">
-            <p className="text-[9px] uppercase tracking-[0.25em] text-faded">
-              How much are you clearing with {nameOf(other)}?
-            </p>
-            {!showPayNumpad ? (
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowPayNumpad(true)}
-                  className="flex items-center justify-center gap-2 rounded-lg border border-gold/50 bg-ivory px-3 py-2.5 text-xs font-semibold uppercase tracking-[0.2em] text-charcoal shadow-sm transition hover:bg-gold/10 active:scale-[0.99]"
-                >
-                  <svg className="h-4 w-4 text-gold" viewBox="0 0 24 24" fill="currentColor">
-                    <rect x="2" y="2" width="4" height="4" rx="1" /><rect x="10" y="2" width="4" height="4" rx="1" /><rect x="18" y="2" width="4" height="4" rx="1" />
-                    <rect x="2" y="10" width="4" height="4" rx="1" /><rect x="10" y="10" width="4" height="4" rx="1" /><rect x="18" y="10" width="4" height="4" rx="1" />
-                    <rect x="2" y="18" width="4" height="4" rx="1" /><rect x="10" y="18" width="4" height="4" rx="1" /><rect x="18" y="18" width="4" height="4" rx="1" />
-                  </svg>
-                  Cleared amount
-                </button>
-                <button
-                  type="button"
-                  onClick={recordFull}
-                  className="flex items-center justify-center gap-2 rounded-lg bg-sage px-3 py-2.5 text-xs font-semibold uppercase tracking-[0.2em] text-ivory shadow-sm transition hover:opacity-90 active:scale-[0.99]"
-                >
-                  ✓ Totally cleared
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-charcoal/20 bg-ivory px-3 py-2 shadow-sm">
-                  <span className="whitespace-nowrap text-[10px] uppercase tracking-[0.25em] text-faded">
-                    You paid
-                  </span>
-                  <input
-                    readOnly
-                    tabIndex={-1}
-                    inputMode="none"
-                    value={draftMoney(payDraft)}
-                    placeholder="₹ 0"
-                    onMouseDown={(e) => e.preventDefault()}
-                    className="w-full min-w-0 bg-transparent text-right font-display text-xl tabular-nums text-charcoal outline-none placeholder:text-faded/50"
-                  />
-                </div>
-                <Numpad
-                  onKey={(k) =>
-                    setPayDraft((d) => {
-                      if (k === "back") return d.slice(0, -1);
-                      if (k === ".") {
-                        if (d.includes(".")) return d;
-                        return d === "" ? "0." : d + ".";
-                      }
-                      if (!/^\d$/.test(k)) return d;
-                      if (d.includes(".")) {
-                        return d.length - d.indexOf(".") <= 2 ? d + k : d;
-                      }
-                      if (d.length >= 7) return d;
-                      if (d === "0") return k;
-                      return d + k;
-                    })
-                  }
-                  onSend={recordPart}
-                  canSend={canPay}
-                  accentHex="#4f6f52"
-                  label="Cleared"
-                />
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  // ── "You're owed" row — read-only (the other person is the debtor) ──
-  const owedRow = ({ other, amountPaise }) => (
-    <div
-      key={`owed-${other}`}
-      className="flex w-full items-center gap-3 rounded-lg bg-sage/[0.06] px-3 py-2"
-    >
-      <span className="min-w-0 flex-1 truncate text-sm text-charcoal">{nameOf(other)}</span>
-      <span className="font-display text-sm font-semibold tabular-nums text-sage">
-        {formatPaise(amountPaise)}
-      </span>
-    </div>
-  );
+  async function record(amountPaise) {
+    if (lock.current || !current || changed || sync !== "Synced") return;
+    if (step === "partial" ? !canPay : step !== "choice" || amountPaise !== due) return;
+    lock.current = true;
+    setStep("saving");
+    try {
+      const ok = await onRecordSettlement({ to: current.other, amountPaise });
+      if (ok) {
+        setPaid(amountPaise);
+        setStep("receipt");
+      } else setStep("error");
+    } finally {
+      lock.current = false;
+    }
+  }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={onClose}>
-      <div className="absolute inset-0 bg-charcoal/50 backdrop-blur-sm" />
-      <div
-        className="pop-in relative z-10 mx-4 max-h-[85vh] w-full max-w-sm overflow-y-auto rounded-2xl border border-gold/30 bg-ivory p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <svg className="h-5 w-5 text-gold" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v12m-3-2.818.879.659 1.171-1.671.505.5A7.5 7.5 0 1 0 7.5 13.5" />
-            </svg>
-            <span className="text-sm font-semibold uppercase tracking-[0.2em] text-gold">
-              Settlement Status
-            </span>
-          </div>
-          <button type="button" onClick={onClose} className="rounded-full p-1 text-faded transition hover:bg-charcoal/10">
-            <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
-            </svg>
-          </button>
+    <dialog
+      ref={dialog}
+      aria-label="Settlement status"
+      onCancel={event => { event.preventDefault(); if (!saving) onClose(); }}
+      onClick={event => { if (!saving && event.target === dialog.current) onClose(); }}
+      className="fixed inset-0 m-auto max-h-[92dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl border border-gold/40 bg-ivory text-charcoal shadow-xl backdrop:bg-charcoal/50 backdrop:backdrop-blur-sm"
+    >
+      <div className="space-y-4 p-5">
+        <div className="flex items-center justify-between gap-2">
+          {step === "list" || saving ? (
+            <h2 className="font-display text-xl">Settlement status</h2>
+          ) : (
+            <button type="button" onClick={back} className="py-1 text-wine">
+              {step === "partial" && !changed ? "‹ Back" : "‹ All balances"}
+            </button>
+          )}
+          <button type="button" disabled={saving} aria-label="Close settlement" onClick={onClose}
+            className="h-9 w-9 rounded-full text-2xl leading-none text-faded hover:bg-charcoal/10">×</button>
         </div>
 
-        {isSettled ? (
-          <div className="flex items-center gap-3 rounded-xl bg-sage/10 px-4 py-4">
-            <span className="text-2xl">✨</span>
-            <div>
-              <p className="text-sm font-medium text-sage">You're fully settled — no balance owed.</p>
-              {!balances && (
-                <p className="mt-1 text-[10px] italic text-faded">
-                  Nothing outstanding in this ledger.
-                </p>
-              )}
+        {saving ? (
+          <p role="status">Saving payment…</p>
+        ) : step === "error" ? (
+          <p role="alert" className="text-wine">Payment unconfirmed. Check the latest balance before trying again.</p>
+        ) : sync !== "Synced" ? (
+          <p role="status">{step === "receipt" && "Payment recorded. "}{sync === "Refreshing" ? "Checking the remaining balance…" : "Reconnect to see the latest balance."}</p>
+        ) : step === "receipt" ? (
+          <div role="status" className="space-y-3 text-center">
+            <p className="break-words text-lg">You cleared {formatPaise(paid)} with {nameOf(selected.other)}.</p>
+            <div className="rounded-xl border border-gold/30 bg-parchment p-4">
+              <p className="text-xs uppercase tracking-widest">{due ? "Still pending" : "Fully settled with " + nameOf(selected.other)}</p>
+              <p className="mt-2 font-display text-3xl tabular-nums">{formatPaise(due)}</p>
             </div>
+            <button type="button" className={primary} onClick={onClose}>Done</button>
           </div>
-        ) : (
-          <div className="space-y-4">
+        ) : changed ? (
+          <p role="alert">This balance changed. Go back to All balances to review it before recording a payment.</p>
+        ) : step === "list" ? (
+          <>
+            {issue && <p role="alert" className="text-wine">{issue}</p>}
+            {claims.map(item=>{
+              const incoming=item.recipient===user.id;
+              return <section key={item.id} className="space-y-2 rounded-xl border border-gold/50 bg-parchment p-3">
+                <p className="italic text-wine">Awaiting confirmation</p>
+                <p className="break-words font-display text-xl">{incoming?"From "+nameOf(item.payer):"To "+nameOf(item.recipient)} · {formatPaise(item.amountPaise)}</p>
+                <p className="text-sm">UPI · Ref {item.id.slice(-8)} · {new Date(item.timestamp).toLocaleString()}</p>
+                {incoming ? <>
+                  <p className="text-sm italic">Check your bank account for this transfer before confirming.</p>
+                  <button disabled={acting} className={primary} onClick={()=>resolve(item.id,"CONFIRMED")}>Confirm receipt</button>
+                  <button disabled={acting} className={secondary} onClick={()=>resolve(item.id,"DECLINED")}>Not received</button>
+                </> : <button disabled={acting} className={secondary} onClick={()=>resolve(item.id,"CANCELLED")}>Withdraw claim</button>}
+              </section>;
+            })}
+            {isSettled && !claims.length && <p className="rounded-lg bg-sage/10 p-4 text-sage">You're fully settled.</p>}
             {iOwe.length > 0 && (
-              <div>
-                <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-wine">You owe</p>
-                <div className="space-y-1.5">{iOwe.map((r) => oweRow(r))}</div>
-              </div>
+              <section className="space-y-2">
+                <h3 className="text-xs uppercase tracking-widest text-wine">You owe</h3>
+                {iOwe.map(row => (
+                  <div key={row.other} className="rounded-xl bg-wine/[0.06] p-2">
+                  <button disabled={waiting(row.other)} type="button"
+                    onClick={() => { setSelected(row); setStep("choice"); }}
+                    className="flex w-full items-center gap-2 rounded-lg bg-wine/[0.06] px-3 py-3 text-left">
+                    <span className="min-w-0 flex-1 truncate">{nameOf(row.other)}</span>
+                    <span className="font-display tabular-nums text-wine">{formatPaise(row.amountPaise)}</span>
+                    <span aria-hidden="true">›</span>
+                  </button>
+                  {!waiting(row.other) && <div className="mt-2 grid grid-cols-2 gap-2">
+                    <button className={primary+" px-1"} onClick={()=>{setSelected(row);setStep("upi");}}>Pay via UPI</button>
+                    <button className={secondary+" px-1"} onClick={()=>{setSelected(row);setStep("choice");}}>Manual</button>
+                  </div>}
+                  </div>
+                ))}
+              </section>
             )}
             {owedToMe.length > 0 && (
-              <div>
-                <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-sage">You're owed</p>
-                <div className="space-y-1.5">{owedToMe.map((r) => owedRow(r))}</div>
-              </div>
+              <section className="space-y-2">
+                <h3 className="text-xs uppercase tracking-widest text-sage">You're owed</h3>
+                {owedToMe.map(row => (
+                  <div key={row.other} className="flex items-center gap-2 rounded-lg bg-sage/[0.06] px-3 py-3">
+                    <span className="min-w-0 flex-1 truncate">{nameOf(row.other)}</span>
+                    <span className="font-display tabular-nums text-sage">{formatPaise(row.amountPaise)}</span>
+                  </div>
+                ))}
+                <p className="text-sm italic text-faded">Only the person who owes can record a payment.</p>
+              </section>
             )}
-            <p className="pt-1 text-center text-[9px] italic text-faded">
-              {iOwe.length > 0
-                ? "Tap what you owe to record a payment."
-                : "Waiting on the people you lent to."}
-            </p>
+          </>
+        ) : (
+          <div className="space-y-3">
+            <div className="text-center">
+              <p className="break-words text-lg">You owe {nameOf(selected.other)}</p>
+              <p className="font-display text-3xl tabular-nums text-wine">{formatPaise(due)}</p>
+            </div>
+            {step === "upi" ? <UpiPayment room={room} recipient={selected.other} due={due} refresh={refresh} back={back} /> : step === "choice" ? (
+              <>
+                <p className="text-center italic text-faded">Cash or outside payment · records immediately. How much have you paid?</p>
+                <button type="button" className={primary} onClick={() => record(due)}>Cleared</button>
+                <button type="button" className={secondary} onClick={() => setStep("partial")}>Some cleared</button>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-gold/40 p-2">
+                  <span className="text-sm">Amount cleared</span>
+                  <output className="font-display text-xl">{draftMoney(draft) || "₹0"}</output>
+                </div>
+                {amount >= due ? (
+                  <p role="alert" className="text-sm text-wine">Enter less than {formatPaise(due)}. For the full amount, go back and choose Cleared.</p>
+                ) : (
+                  <p aria-live="polite" className="text-center text-sm">Pending after payment · {formatPaise(canPay ? due - amount : due)}</p>
+                )}
+                <Numpad onKey={key => setDraft(value => enterDigit(value, key))}
+                  onSend={() => record(amount)} canSend={canPay} accentHex="#4f6f52" label="Confirm payment" />
+              </>
+            )}
           </div>
         )}
       </div>
-    </div>
+    </dialog>
   );
 }

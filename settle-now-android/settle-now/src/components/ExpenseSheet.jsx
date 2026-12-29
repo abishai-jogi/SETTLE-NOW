@@ -7,10 +7,11 @@ import { defaultValues } from "../lib/splitDefaults.js";
 import Avatar from "./Avatar.jsx";
 import Numpad from "./Numpad.jsx";
 
+const SUGGESTIONS = ["Curd", "Curries", "Milk"];
+
 const MODES = [
   { key: "EQUAL", label: "Equal" },
   { key: "EXACT", label: "Exact" },
-  { key: "PERCENT", label: "Percent" },
   { key: "SHARES", label: "Shares" },
 ];
 
@@ -20,24 +21,33 @@ const MODES = [
  * Replaces the old "always split among everyone" hardcode:
  *  - participant picker (toggleable avatars, pre-filled with everyone)
  *  - "I am part of this split" toggle (payer_participates)
- *  - split-mode segmented control: Equal / Exact / Percent / Shares
+ *  - split-mode segmented control: Equal / Exact / Shares
  *  - live per-mode input with validation; EXACT blocks submit until the
- *    remaining-to-allocate figure reaches exactly ₹0.00 (integer paise)
+ *    remaining-to-allocate figure reaches exactly ₹0 (integer paise)
  *
  * onSend receives a canonical bill:
- * { amount_paise, splitType, payerParticipates, splitAmongIds, shares[] }
+ * { amount_paise, description, splitType, payerParticipates, splitAmongIds, shares[] }
  */
-export default function ExpenseSheet({ user, members, onSend, onClose }) {
+export default function ExpenseSheet({ user, members, onSend, onClose, saving, sync }) {
   const [draft, setDraft] = useState(""); // rupee-string amount, owned here
-  const [step, setStep] = useState("amount"); // "amount" → "split"
+  const [step, setStep] = useState("amount"); // amount → split → purpose
+  const [purpose, setPurpose] = useState("");
   const [mode, setMode] = useState("EQUAL");
   const [participantIds, setParticipantIds] = useState(() => members.map((m) => m.id));
-  const [payerParticipates, setPayerParticipates] = useState(true);
+  const payerParticipates = participantIds.includes(user.id);
   // per-participant draft values keyed by user id
   const [exactDrafts, setExactDrafts] = useState({});
-  const [percentDrafts, setPercentDrafts] = useState({});
   const [weightDrafts, setWeightDrafts] = useState({});
-  const [edited, setEdited] = useState({ EXACT: false, PERCENT: false, SHARES: false });
+  const [edited, setEdited] = useState({ EXACT: false, SHARES: false });
+
+  const memberKey = members.map(m => m.id).join(",");
+  const [initialMembers, setInitialMembers] = useState(memberKey);
+  useEffect(() => {
+    // Keep manual choices intact once the split review has started.
+    if (memberKey === initialMembers) return;
+    if (step === "amount" && participantIds.join(",") === initialMembers) setParticipantIds(memberKey.split(",").filter(Boolean));
+    setInitialMembers(memberKey);
+  }, [memberKey, initialMembers, participantIds, step]);
 
   const amountPaise = toPaise(draft || "0");
   const amountValid = Number.isSafeInteger(amountPaise) && amountPaise > 0;
@@ -51,7 +61,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
   /** The payer toggle and the participant list are the same decision — keep
    *  them in sync so the two controls can never disagree. */
   const setPayerIn = (joins) => {
-    setPayerParticipates(joins);
+
     setParticipantIds((prev) =>
       joins
         ? prev.includes(user.id) ? prev : [...prev, user.id]
@@ -61,7 +71,6 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
 
   const setModeValue = (id, v) => {
     if (mode === "EXACT") { setExactDrafts((d) => ({ ...d, [id]: v })); setEdited((e) => ({ ...e, EXACT: true })); }
-    else if (mode === "PERCENT") { setPercentDrafts((d) => ({ ...d, [id]: v })); setEdited((e) => ({ ...e, PERCENT: true })); }
     else { setWeightDrafts((d) => ({ ...d, [id]: v })); setEdited((e) => ({ ...e, SHARES: true })); }
   };
 
@@ -79,7 +88,6 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
       return next;
     };
     if (mode === "EXACT") setExactDrafts((p) => fill(p, "EXACT"));
-    if (mode === "PERCENT") setPercentDrafts((p) => fill(p, "PERCENT"));
     if (mode === "SHARES") setWeightDrafts((p) => fill(p, "SHARES"));
   }, [mode, participantIds, amountPaise, edited]);
 
@@ -87,7 +95,6 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
   const resetDefaults = () => {
     const values = defaultValues(mode, participantIds, amountPaise);
     if (mode === "EXACT") { setExactDrafts(values); setEdited((e) => ({ ...e, EXACT: false })); }
-    if (mode === "PERCENT") { setPercentDrafts(values); setEdited((e) => ({ ...e, PERCENT: false })); }
     if (mode === "SHARES") { setWeightDrafts(values); setEdited((e) => ({ ...e, SHARES: false })); }
   };
 
@@ -101,10 +108,9 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
     if (mode === "EQUAL") return undefined;
     return participantIds.map((id) => {
       if (mode === "EXACT") return { user_id: id, amount_paise: toPaise(exactDrafts[id] || "0") || 0 };
-      if (mode === "PERCENT") return { user_id: id, percent: num(percentDrafts[id]) ?? 0 };
       return { user_id: id, weight: num(weightDrafts[id]) ?? 0 };
     });
-  }, [mode, participantIds, exactDrafts, percentDrafts, weightDrafts]);
+  }, [mode, participantIds, exactDrafts, weightDrafts]);
 
   // live preview through the SAME engine the server uses
   const preview = useMemo(() => {
@@ -128,21 +134,22 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
   const participantList = participantIds.map((id) => members.find((m) => m.id === id)).filter(Boolean);
 
   const send = () => {
-    if (!preview?.ok) return;
+    if (blocked || !purpose.trim()) return;
     const sharesForServer = mode === "EQUAL"
       ? undefined
       : preview.shares.map((s, i) => ({
           userId: s.user_id,
           ...(mode === "EXACT" ? { amount_paise: s.share_paise } : {}),
-          ...(mode === "PERCENT" ? { percent: num(percentDrafts[s.user_id]) ?? 0 } : {}),
           ...(mode === "SHARES" ? { weight: num(weightDrafts[s.user_id]) ?? 0 } : {}),
         }));
     onSend({
       amount_paise: amountPaise,
+      description: purpose.trim(),
       splitType: mode,
       payerParticipates,
       splitAmongIds: participantIds,
       shares: sharesForServer,
+      resolvedShares: preview.shares,
     });
   };
 
@@ -158,29 +165,14 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
       const value = exactDrafts[id] ?? "";
       return (
         <input
-          inputMode="decimal"
+          inputMode="numeric"
           value={value}
           onChange={(e) => {
             const v = e.target.value;
-            if (v === "" || /^\d{0,7}(\.\d{0,2})?$/.test(v)) setModeValue(id, v);
+            if (v === "" || /^\d{0,7}$/.test(v)) setModeValue(id, v);
           }}
-          placeholder="0.00"
+          placeholder="0"
           className="w-24 rounded-md border border-charcoal/20 bg-ivory px-2 py-1 text-right text-sm tabular-nums text-charcoal outline-none focus:border-gold"
-        />
-      );
-    }
-    if (mode === "PERCENT") {
-      const value = percentDrafts[id] ?? "";
-      return (
-        <input
-          inputMode="decimal"
-          value={value}
-          onChange={(e) => {
-            const v = e.target.value;
-            if (v === "" || /^\d{0,3}(\.\d{0,2})?$/.test(v)) setModeValue(id, v);
-          }}
-          placeholder="%"
-          className="w-20 rounded-md border border-charcoal/20 bg-ivory px-2 py-1 text-right text-sm tabular-nums text-charcoal outline-none focus:border-gold"
         />
       );
     }
@@ -203,7 +195,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
     <div className="fixed inset-0 z-50 flex items-end" onClick={onClose}>
       <div className="absolute inset-0" />
       <div
-        className="pop-in relative z-10 max-h-[92vh] w-full overflow-y-auto rounded-t-2xl bg-parchment shadow-xl"
+        className="pop-in relative z-10 max-h-[92dvh] pb-[env(safe-area-inset-bottom)] w-full overflow-y-auto rounded-t-2xl bg-parchment shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex justify-center pt-3">
@@ -211,8 +203,53 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
         </div>
 
         <div className="mx-auto max-w-3xl space-y-3 px-3 pb-5 pt-2">
-          {/* ── Step 1: the amount ─────────────────────────────────────── */}
-          {step === "amount" ? (
+          {step === "purpose" ? (
+            <form
+              className="mx-auto max-w-md space-y-4 px-1 pb-2"
+              onSubmit={event => { event.preventDefault(); send(); }}
+            >
+              <div className="flex items-center justify-between border-b border-gold/40 pb-3">
+                <button type="button" className="py-1 text-wine" onClick={() => setStep("split")}>
+                  ‹ Edit split
+                </button>
+                <span className="font-display text-xl tabular-nums">{draftMoney(draft)}</span>
+              </div>
+              <div>
+                <label htmlFor="expense-purpose" className="font-display text-2xl text-charcoal">
+                  Paid for
+                </label>
+                <input
+                  id="expense-purpose"
+                  required
+                  maxLength={80}
+                  value={purpose}
+                  onChange={event => setPurpose(event.target.value)}
+                  placeholder="Type an item or choose below"
+                  className="mt-2 w-full rounded-lg border border-charcoal/25 bg-ivory px-4 py-3 text-lg text-charcoal outline-none focus:border-gold"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {SUGGESTIONS.map(item => (
+                  <button
+                    key={item}
+                    type="button"
+                    aria-pressed={purpose.trim() === item}
+                    onClick={() => setPurpose(item)}
+                    className="rounded-full border border-gold/60 bg-ivory py-2 text-charcoal transition active:scale-95 aria-pressed:bg-charcoal aria-pressed:text-ivory"
+                  >
+                    {item}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="submit"
+                disabled={saving || sync !== "Synced" || blocked || !purpose.trim()}
+                className="w-full rounded-lg bg-wine py-3.5 text-xs font-semibold uppercase tracking-[0.2em] text-ivory shadow transition active:scale-[0.99] disabled:opacity-40"
+              >
+                {saving ? "Saving…" : sync !== "Synced" ? "Waiting for connection" : "Save expense"}
+              </button>
+            </form>
+          ) : step === "amount" ? (
             <>
               <div className="no-scrollbar flex gap-1.5 overflow-x-auto">
                 {CHIP_AMOUNTS.map((amt) => (
@@ -243,17 +280,11 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
               </div>
 
               <Numpad
+                decimal={false}
                 onKey={(k) =>
                   setDraft((d) => {
                     if (k === "back") return d.slice(0, -1);
-                    if (k === ".") {
-                      if (d.includes(".")) return d;
-                      return d === "" ? "0." : d + ".";
-                    }
                     if (!/^\d$/.test(k)) return d;
-                    if (d.includes(".")) {
-                      return d.length - d.indexOf(".") <= 2 ? d + k : d;
-                    }
                     if (d.length >= 7) return d;
                     if (d === "0") return k;
                     return d + k;
@@ -292,7 +323,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
           {/* Split mode segmented control */}
           <div>
             <p className="mb-1 text-[9px] uppercase tracking-[0.25em] text-faded">Split mode</p>
-            <div className="grid grid-cols-4 gap-1 rounded-lg bg-charcoal/5 p-1">
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-charcoal/5 p-1">
               {MODES.map((m) => (
                 <button
                   key={m.key}
@@ -328,7 +359,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
           <div>
             <div className="mb-1 flex items-baseline justify-between">
               <p className="text-[9px] uppercase tracking-[0.25em] text-faded">
-                Split between
+                Split between · {participantIds.length} of {members.length}
               </p>
               <button
                 type="button"
@@ -349,13 +380,19 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
                   <button
                     key={m.id}
                     type="button"
+                    aria-pressed={on}
                     onClick={() => toggleParticipant(m.id)}
                     className={`flex items-center gap-1.5 rounded-full border px-1.5 py-1 pr-3 transition active:scale-95 ${
-                      on ? "border-gold/60 bg-gold/10 shadow-sm" : "border-charcoal/15 bg-ivory/60 opacity-50"
+                      on ? "border-sage/70 bg-sage/10 shadow-sm" : "border-charcoal/15 bg-ivory/60 opacity-50"
                     }`}
                   >
                     <Avatar person={m} size="sm" />
-                    <span className="text-xs text-charcoal">{m.name}</span>
+                    <span className="text-sm font-semibold text-charcoal">{m.name}</span>
+                    {on && mode === "EQUAL" && preview?.ok && (
+                      <span className="text-sm font-semibold tabular-nums text-sage">
+                        {formatPaise(preview.shares.find(row => row.user_id === m.id).share_paise)}
+                      </span>
+                    )}
                     {on && <span className="text-[9px] text-sage">✓</span>}
                   </button>
                 );
@@ -368,7 +405,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
             <div className="rounded-lg border border-charcoal/15 bg-ivory/80 p-3">
               <div className="mb-2 flex items-baseline justify-between">
                 <p className="text-[9px] uppercase tracking-[0.25em] text-faded">
-                  {mode === "EXACT" ? "Exact amounts" : mode === "PERCENT" ? "Percentages" : "Weights"}
+                  {mode === "EXACT" ? "Exact amounts" : "Weights"}
                 </p>
                 <button
                   type="button"
@@ -426,11 +463,11 @@ export default function ExpenseSheet({ user, members, onSend, onClose }) {
             </p>
           )}
 
-          {/* Proceed — the split is only recorded from here */}
+          {/* Review the purpose before saving */}
           <div className="sticky bottom-0 -mx-3 mt-1 border-t border-charcoal/10 bg-parchment/95 px-3 pb-1 pt-3 backdrop-blur-sm">
             <button
               type="button"
-              onClick={send}
+              onClick={() => setStep("purpose")}
               disabled={blocked}
               className="flex w-full items-center justify-center gap-2 rounded-lg py-3.5 text-xs font-semibold uppercase tracking-[0.25em] shadow transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
               style={{

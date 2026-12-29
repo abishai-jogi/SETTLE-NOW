@@ -1,11 +1,14 @@
 import { genUuid } from "./uid.js";
 import { toPaise } from "./money.js";
 
-const MEMBERS_KEY = "settle-now.members.v3";
-export const BILLS_KEY = "settle-now.bills.v3";
-const USER_KEY = "settle-now.user.v2";
-const LEDGERS_KEY = "settle-now.ledgers.v1";
-const SETTLEMENTS_KEY = "settle-now.settlements.v1";
+// A fresh deployment can start with empty storage without deleting older device archives.
+const namespace = import.meta.env?.VITE_STORAGE_NAMESPACE;
+const cachePrefix = namespace ? `settle-now.${namespace}.` : "settle-now.";
+const MEMBERS_KEY = cachePrefix + "members.v3";
+export const BILLS_KEY = cachePrefix + "bills.v3";
+const USER_KEY = cachePrefix + "user.v2";
+const LEDGERS_KEY = cachePrefix + "ledgers.v1";
+const SETTLEMENTS_KEY = cachePrefix + "settlements.v1";
 
 // API base — priority:
 // 1. VITE_API_BASE env var set at build time (used for the Vercel production build)
@@ -19,29 +22,68 @@ const API_BASE = (() => {
   return `${loc.protocol}//${loc.host}`;
 })();
 
-// ── One-time cache reset ──────────────────────────────────────────────
-// Bump CACHE_VERSION to wipe EVERY device's saved logins and cached data on
-// next load — used to give the deployed app a fresh start after a server wipe.
-// Each device runs this exactly once, then behaves normally.
-const CACHE_VERSION = 5;
-const CACHE_FLAG_KEY = "settle-now.cacheVersion";
+const TOKEN = cachePrefix + "session";
+export const signedIn = () => Boolean(sessionStorage.getItem(TOKEN));
 
-function ensureCacheVersion() {
-  try {
-    if (Number(localStorage.getItem(CACHE_FLAG_KEY)) === CACHE_VERSION) return;
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith("settle-now.")) localStorage.removeItem(key);
-    }
-    localStorage.setItem(CACHE_FLAG_KEY, String(CACHE_VERSION));
-  } catch { /* storage unavailable — nothing to reset */ }
+async function request(url, options = {}) {
+  const token = sessionStorage.getItem(TOKEN);
+  const headers = new Headers(options.headers);
+  if (token) headers.set("Authorization", "Bearer " + token);
+  const response = await fetch(url, { ...options, headers, signal: AbortSignal.timeout(12000) });
+  if (token && response.status === 401 && sessionStorage.getItem(TOKEN) === token) {
+    sessionStorage.removeItem(TOKEN);
+    window.dispatchEvent(new Event("session-ended"));
+  }
+  return response;
 }
-ensureCacheVersion();
+
+// Keep UPI addresses out of localStorage, room snapshots and analytics.
+export async function paymentApi(path,method="GET",body) {
+  const response=await request(API_BASE+"/api"+path,{
+    method,cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)
+  });
+  const data=await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+let currentClaims;
+export function claimsFor(room,user) {
+  return currentClaims?.room===room && currentClaims.user===user ? currentClaims.items : [];
+}
+
+export async function pushSettings(action, subscription) {
+  const response = await request(API_BASE + "/api/push/" + action, {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(subscription || {})
+  });
+  if (!response.ok) throw new Error("Push unavailable");
+  return action === "status" ? response.json() : null;
+}
+
+export async function account(mode, name, password) {
+  const response = await request(API_BASE + "/api/auth/" + mode, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, password })
+  });
+  if (response.status === 409 || response.status === 401) return null;
+  if (!response.ok) throw new Error("Sign-in unavailable");
+  const { user, token } = await response.json();
+  if (!user?.id || !token) throw new Error("Invalid account response");
+  upsertMembers([user]);
+  sessionStorage.setItem(TOKEN, token);
+  return user;
+}
+
+export function logout() {
+  if (signedIn()) request(API_BASE + "/api/auth/logout", { method: "POST" }).catch(() => {});
+  sessionStorage.removeItem(TOKEN);
+  clearUser();
+}
 
 // ── Legacy bill migration (runs once per device) ─────────────────────
 // v4-and-earlier bills hold rupee floats and are always EQUAL across
 // splitAmongIds. Convert to the canonical integer-paise shape, persist the
-// converted value (idempotent), and re-push so server and client agree.
+// converted value (idempotent), without uploading private data.
 function migrateLegacyBills() {
   try {
     const arr = JSON.parse(localStorage.getItem(BILLS_KEY));
@@ -55,16 +97,13 @@ function migrateLegacyBills() {
         b.splitType = b.splitType || "EQUAL";
         b.payerParticipates = b.payerParticipates ?? true;
         changed = true;
-        // fire-and-forget re-push of the converted bill
-        const converted = b;
-        pushBillToServer(converted).catch(() => { /* offline — will push on next edit */ });
       }
     }
     if (changed) localStorage.setItem(BILLS_KEY, JSON.stringify(arr));
   } catch { /* corrupt cache — next poll heals it */ }
 }
 
-const balancesCacheKey = (ledgerId) => `settle-now.balances.${ledgerId}`;
+const balancesCacheKey = (ledgerId) => `${cachePrefix}balances.${ledgerId}`;
 
 // Run the one-time legacy-bill conversion at module load.
 migrateLegacyBills();
@@ -104,40 +143,6 @@ export const saveMembers = (members) =>
 export const isLocalAccount = (m) =>
   Boolean(m && (m.isLocalAccount === true || (m.passwordHash || "").length > 0));
 
-/** Update a member's ID (when server assigns a proper UUID for cross-device sync). */
-export function updateMemberId(oldId, newId) {
-  if (oldId === newId) return;
-  const members = loadMembers();
-  const member = members.find((m) => m.id === oldId);
-  if (!member) return;
-  member.id = newId;
-  saveMembers(members);
-  // Also update bill payerIds
-  try {
-    const arr = JSON.parse(localStorage.getItem(BILLS_KEY));
-    if (Array.isArray(arr)) {
-      for (const b of arr) {
-        if (b.payerId === oldId) b.payerId = newId;
-        if (Array.isArray(b.splitAmongIds)) {
-          b.splitAmongIds = b.splitAmongIds.map((id) => (id === oldId ? newId : id));
-        }
-      }
-      localStorage.setItem(BILLS_KEY, JSON.stringify(arr));
-    }
-  } catch { /* ok */ }
-  // Update session user ID
-  const savedId = loadSavedUser();
-  if (savedId === oldId) saveUser(newId);
-  // Update ledger member IDs
-  const ledgers = loadLedgers();
-  let changed = false;
-  for (const l of ledgers) {
-    const idx = l.memberIds.indexOf(oldId);
-    if (idx >= 0) { l.memberIds[idx] = newId; changed = true; }
-  }
-  if (changed) saveLedgers(ledgers);
-}
-
 // ── Bills (ledger-scoped) ─────────────────────────────────────────────
 
 export function loadBills(ledgerId) {
@@ -164,61 +169,62 @@ export function loadBills(ledgerId) {
 export const saveBills = (bills) =>
   localStorage.setItem(BILLS_KEY, JSON.stringify(bills));
 
-/** Append a bill to the global list (ledger-scoped via ledgerId field) AND push to server. */
-export function appendBill(bill) {
-  const all = loadAllBills();
-  all.push(bill);
-  localStorage.setItem(BILLS_KEY, JSON.stringify(all));
-  // Fire-and-forget: push to server for cross-device sync
-  pushBillToServer(bill).catch((err) => console.error('[appendBill] server push failed:', err.message));
+/** POST a bill to the backend for cross-device sync (integer paise wire format). */
+export async function appendBill(bill) {
+  const amount_paise = typeof bill.amount_paise === "number" ? bill.amount_paise : toPaise(bill.amount ?? 0);
+  if (!Number.isSafeInteger(amount_paise) || amount_paise <= 0) {
+    throw new Error('Invalid amount');
+  }
+  const payload = {
+    expense_id: bill.id,
+    paid_by: bill.payerId,
+    amount_paise,
+    split_among: bill.splitAmongIds || [],
+    description: bill.description || '',
+    split_type: bill.splitType || 'EQUAL',
+    payer_participates: bill.payerParticipates !== false,
+  };
+  // Non-EQUAL modes carry explicit shares — send them so the server stores
+  // exactly what the user saw (it re-validates through the same engine).
+  if ((bill.splitType || 'EQUAL') !== 'EQUAL' && Array.isArray(bill.shares)) {
+    payload.shares = bill.shares.map((s) => ({
+      user_id: s.userId ?? s.user_id,
+      amount_paise: s.amount_paise,
+      percent: s.percent,
+      weight: s.weight,
+    }));
+    payload.participant_ids = payload.split_among;
+  }
+  // Older servers split in paise. Send the reviewed amounts explicitly
+  // when the legacy algorithm could produce different shares.
+  const supportsRupees = loadLedgers().find(l => l.id === bill.ledgerId)?.wholeRupees;
+  if (!supportsRupees && bill.resolvedShares && (bill.splitType === "SHARES" ||
+      (bill.splitType === "EQUAL" && (amount_paise / 100) % payload.split_among.length !== 0))) {
+    payload.split_type = "EXACT";
+    payload.shares = bill.resolvedShares.map(({user_id, share_paise}) => ({ user_id, amount_paise: share_paise }));
+  }
+  return record(bill.ledgerId,"expenses","expense_id",payload);
 }
 
-/** POST a bill to the backend for cross-device sync (integer paise wire format). */
-async function pushBillToServer(bill) {
-  try {
-    const amount_paise = typeof bill.amount_paise === "number" ? bill.amount_paise : toPaise(bill.amount ?? 0);
-    if (!Number.isSafeInteger(amount_paise) || amount_paise <= 0) {
-      console.error('[pushBillToServer] invalid amount_paise, skipping push', bill.id);
-      return;
-    }
-    const payload = {
-      expense_id: bill.id,
-      paid_by: bill.payerId,
-      amount_paise,
-      split_among: bill.splitAmongIds || [],
-      description: bill.description || '',
-      split_type: bill.splitType || 'EQUAL',
-      payer_participates: bill.payerParticipates !== false,
-    };
-    // Non-EQUAL modes carry explicit shares — send them so the server stores
-    // exactly what the user saw (it re-validates through the same engine).
-    if ((bill.splitType || 'EQUAL') !== 'EQUAL' && Array.isArray(bill.shares)) {
-      payload.shares = bill.shares.map((s) => ({
-        user_id: s.userId ?? s.user_id,
-        amount_paise: s.amount_paise,
-        percent: s.percent,
-        weight: s.weight,
-      }));
-      payload.participant_ids = payload.split_among;
-    }
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(bill.ledgerId)}/expenses`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      console.error('[pushBillToServer] error:', res.status, body);
-    }
-  } catch (err) {
-    console.error('[pushBillToServer] fetch failed:', err.message);
-  }
+// Retain the same request ID across timeouts and reloads until the server confirms the write.
+async function record(room,route,field,payload) {
+  const key = cachePrefix + JSON.stringify([room,route,{...payload,[field]:undefined}]);
+  payload[field] = sessionStorage.getItem(key) || payload[field];
+  sessionStorage.setItem(key,payload[field]);
+  const res = await request(API_BASE + "/api/rooms/" + encodeURIComponent(room) + "/" + route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const result = await res.json();
+  if (!res.ok || !result.ok || result[field] !== payload[field]) throw new Error(result.error || 'Save failed');
+  sessionStorage.removeItem(key);
 }
 
 /** Fetch all bills for a ledger from the server (cross-device sync). */
 export async function fetchBillsFromServer(ledgerId) {
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/expenses`);
+    const res = await request(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/expenses`);
     if (!res.ok) return null;
     const data = await res.json();
     return Array.isArray(data.bills) ? data.bills : null;
@@ -238,11 +244,11 @@ export async function fetchBillsFromServer(ledgerId) {
  */
 export async function fetchBalancesFromServer(ledgerId) {
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/balances`);
+    const res = await request(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/balances`);
     if (!res.ok) return null;
     const data = await res.json();
     if (!data || typeof data.nets !== 'object') return null;
-    localStorage.setItem(balancesCacheKey(ledgerId), JSON.stringify(data));
+
     return data;
   } catch (err) {
     console.error('[fetchBalancesFromServer] failed:', err.message);
@@ -272,15 +278,6 @@ export function mergeBalancesFromServer(ledgerId, derivation) {
   return cachedBalances(ledgerId);
 }
 
-/** Clear all bills for a ledger on the server. */
-export async function clearBillsOnServer(ledgerId) {
-  try {
-    await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/expenses`, { method: 'DELETE' });
-  } catch (err) {
-    console.error('[clearBillsOnServer] failed:', err.message);
-  }
-}
-
 export function loadAllBillsLocal() {
   try {
     const arr = JSON.parse(localStorage.getItem(BILLS_KEY));
@@ -306,6 +303,7 @@ export function clearBillsForLedger(ledgerId) {
 export function purgeLedgerEverywhere(ledgerId) {
   saveLedgers(loadLedgers().filter((l) => l.id !== ledgerId));
   clearBillsForLedger(ledgerId);
+  localStorage.removeItem(balancesCacheKey(ledgerId));
   const allSettlements = loadAllSettlements().filter((s) => s.ledgerId !== ledgerId);
   localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify(allSettlements));
   // Member records themselves stay — they are shared across ledgers
@@ -333,7 +331,7 @@ export function loadSettlements(ledgerId) {
  * amountPaise is canonical (integer paise); amount (rupees) is the legacy path.
  * status: 'COMPLETED' (confirmed, clears the debt) or 'PENDING' (initiated,
  * still counts against the balance until confirmed).
- * Saves locally and pushes to the server for cross-device sync (fire-and-forget).
+ * Wait for the server to confirm before updating balances.
  */
 export function appendSettlement({ ledgerId, fromUserId, toUserId, amountPaise, amount, status = 'COMPLETED', method = 'OTHER', note = '' }) {
   const paise =
@@ -353,109 +351,36 @@ export function appendSettlement({ ledgerId, fromUserId, toUserId, amountPaise, 
     settledAt: status === 'COMPLETED' ? Date.now() : null,
     timestamp: Date.now(),
   };
-  const all = loadAllSettlements();
-  all.push(settlement);
-  localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify(all));
-  pushSettlementToServer(settlement).catch((err) =>
-    console.error('[appendSettlement] server push failed:', err.message)
-  );
-  return settlement;
-}
-
-/** Transition a locally-cached settlement's lifecycle state and sync it. */
-export function updateSettlementStatus(ledgerId, settlementId, status) {
-  const all = loadAllSettlements();
-  const s = all.find((x) => x.id === settlementId && x.ledgerId === ledgerId);
-  if (!s) return null;
-  s.status = status;
-  if (status === 'COMPLETED' && !s.settledAt) s.settledAt = Date.now();
-  localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify(all));
-  fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/settlements/${encodeURIComponent(settlementId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status }),
-  }).catch((err) => console.error('[updateSettlementStatus] failed:', err.message));
-  return s;
+  return pushSettlementToServer(settlement);
 }
 
 async function pushSettlementToServer(s) {
-  try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(s.ledgerId)}/settlements`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        settlement_id: s.id,
-        from_user: s.fromUserId,
-        to_user: s.toUserId,
-        amount_paise: s.amount_paise,
-        status: s.status || 'COMPLETED',
-        method: s.method || 'OTHER',
-        note: s.note || '',
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      console.error('[pushSettlementToServer] error:', res.status, body);
-    }
-  } catch (err) {
-    console.error('[pushSettlementToServer] fetch failed:', err.message);
-  }
+  return record(s.ledgerId,"settlements","settlement_id",{
+      settlement_id: s.id,
+      from_user: s.fromUserId,
+      to_user: s.toUserId,
+      amount_paise: s.amount_paise,
+      status: s.status || 'COMPLETED',
+      method: s.method || 'OTHER',
+      note: s.note || '',
+  });
 }
 
-/**
- * Merge server settlements into the local cache (cross-device sync).
- * Returns the full local list for this ledger after merging, or null on failure.
- */
-export async function mergeSettlementsFromServer(ledgerId) {
-  try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/settlements`);
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!Array.isArray(data.settlements)) return null;
-
-    const all = loadAllSettlements();
-    const knownIds = new Set(all.map((s) => s.id));
-    let changed = false;
-    for (const srv of data.settlements) {
-      if (!srv?.id || knownIds.has(srv.id)) continue;
-      // Coerce types — server may return strings from PostgreSQL
-      const amount = typeof srv.amount === 'string' ? Number(srv.amount) : srv.amount;
-      const amount_paise =
-        typeof srv.amount_paise === 'number'
-          ? srv.amount_paise
-          : toPaise(amount ?? 0);
-      const ts = typeof srv.timestamp === 'string' ? Number(srv.timestamp) : srv.timestamp;
-      all.push({
-        id: srv.id,
-        ledgerId,
-        fromUserId: srv.fromUserId,
-        toUserId: srv.toUserId,
-        amount,
-        amount_paise,
-        status: srv.status || 'COMPLETED',
-        method: srv.method || 'OTHER',
-        note: srv.note || '',
-        settledAt: srv.settledAt ?? null,
-        timestamp: ts,
-      });
-      knownIds.add(srv.id);
-      changed = true;
-    }
-    if (changed) localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify(all));
-    return all.filter((s) => s.ledgerId === ledgerId);
-  } catch (err) {
-    console.error('[mergeSettlementsFromServer] failed:', err.message);
-    return null;
-  }
-}
-
-/** Remove all settlements for a ledger locally AND on the server. */
-export function clearSettlementsForLedger(ledgerId) {
-  const all = loadAllSettlements().filter((s) => s.ledgerId !== ledgerId);
-  localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify(all));
-  fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/settlements`, { method: 'DELETE' }).catch(
-    (err) => console.error('[clearSettlementsForLedger] server clear failed:', err.message)
-  );
+export async function syncRoom(id, active) {
+  const response = await request(API_BASE + "/api/rooms/" + encodeURIComponent(id) + "/snapshot");
+  if (!response.ok) return false;
+  const data = await response.json();
+  const { bills, settlements, balances } = data;
+  if (!active() || !Array.isArray(bills) || !Array.isArray(settlements) ||
+      !balances?.nets || !applyRoom(id, data)) return false;
+  currentClaims={room:id,user:loadSavedUser(),items:data.claims || []};
+  const payments = settlements.map(item => ({...item, ledgerId:id}));
+  const otherBills = loadAllBillsLocal().filter(item => item.ledgerId !== id);
+  const otherPayments = loadAllSettlements().filter(item => item.ledgerId !== id);
+  saveBills([...otherBills, ...bills]);
+  localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify([...otherPayments, ...payments]));
+  mergeBalancesFromServer(id, balances);
+  return true;
 }
 
 // ── Ledgers ────────────────────────────────────────────────────────────
@@ -485,16 +410,13 @@ export const saveLedgers = (ledgers) =>
  * Create a ledger — writes to the backend API (shared across devices)
  * and caches in localStorage for offline access.
  */
-export async function createLedger(name, creatorId, creatorName) {
+export async function createLedger(name) {
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/create`, {
+    const res = await request(`${API_BASE}/api/rooms/create`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         name: name.trim(),
-        creator_id: creatorId,
-        creator_name: creatorName,
-        creator_color: (loadMembers().find(m => m.id === creatorId) || {}).color || null,
       }),
     });
 
@@ -529,24 +451,9 @@ export async function createLedger(name, creatorId, creatorName) {
       upsertMembers(result.members);
     }
 
-    return { ledger: local, dbUserId: result.db_user_id || creatorId };
+    return local;
   } catch (err) {
-    console.error("[createLedger] Failed, falling back to local:", err.message);
-
-    // Offline fallback — create locally (won't be visible to other devices)
-    const local = {
-      id: genUuid(),
-      name: name.trim(),
-      inviteCode: generateInviteCode(),
-      createdBy: creatorId,
-      createdAt: Date.now(),
-      memberIds: [creatorId],
-      offlineOnly: true, // never uploaded — reconciliation must not purge it
-    };
-    const ledgers = loadLedgers();
-    ledgers.push(local);
-    saveLedgers(ledgers);
-    return { ledger: local, dbUserId: creatorId };
+      throw new Error("Could not confirm ledger creation. Check your connection and ledgers before retrying.", { cause: err });
   }
 }
 
@@ -554,29 +461,21 @@ export async function createLedger(name, creatorId, creatorName) {
  * Join a ledger — queries the backend API (shared across devices)
  * and caches the result in localStorage.
  */
-export async function joinLedger(inviteCode, userId, userName) {
+export async function joinLedger(inviteCode) {
   const code = inviteCode.trim().toUpperCase();
 
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/join`, {
+    const res = await request(`${API_BASE}/api/rooms/join`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         invite_code: code,
-        user_id: userId,
-        user_name: userName,
-        user_color: (loadMembers().find(m => m.id === userId) || {}).color || null,
       }),
     });
 
     if (res.status === 404) {
-      console.log(`[joinLedger] No ledger found for code "${code}"`);
-      // If a locally cached ledger shares this code, it was deleted server-side
-      // (e.g. by its admin on another device) — purge it locally too.
-      // Offline-only ledgers never existed on the server, so leave them alone.
-      const stale = loadLedgers().find((l) => l.inviteCode === code && !l.offlineOnly);
-      if (stale) purgeLedgerEverywhere(stale.id);
-      return null;
+      const body = await res.json().catch(() => ({}));
+      return body.error === "room_not_found" ? null : "unreachable";
     }
     if (res.status === 405 || res.status === 501) {
       // Backend routes missing — likely the API is not deployed at this origin
@@ -620,30 +519,12 @@ export async function joinLedger(inviteCode, userId, userName) {
       upsertMembers(result.members);
     }
 
-    return { ledger: local, dbUserId: result.db_user_id || userId };
+    return local;
   } catch (err) {
     console.error("[joinLedger] API failed:", err.message);
 
-    // Offline fallback — check local cache only
-    const ledgers = loadLedgers();
-    const ledger = ledgers.find((l) => l.inviteCode === code);
-    if (!ledger) return null;
-    if (ledger.memberIds.includes(userId)) return { ledger, dbUserId: userId };
-    if (ledger.memberIds.length >= 10) return "full";
-    ledger.memberIds.push(userId);
-    saveLedgers(ledgers);
-    return { ledger, dbUserId: userId };
+    return "unreachable";
   }
-}
-
-const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-
-function generateInviteCode(length = 6) {
-  let code = "";
-  for (let i = 0; i < length; i++) {
-    code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
-  }
-  return code;
 }
 
 export function getLedgerMembers(ledger, allMembers) {
@@ -656,25 +537,26 @@ export function getLedgerMembers(ledger, allMembers) {
  */
 export async function refreshLedger(ledgerId) {
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}`);
+    const res = await request(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}`);
     if (res.status === 404) {
-      // The ledger was deleted (by its admin on another device, for example).
-      // Purge it everywhere locally so it disappears for this user too —
-      // unless it was created offline and never uploaded (server can't know it).
-      const local = loadLedgers().find((l) => l.id === ledgerId);
-      if (local?.offlineOnly) return null;
-      console.log(`[refreshLedger] Ledger ${ledgerId} no longer exists — removing locally`);
-      purgeLedgerEverywhere(ledgerId);
-      return { deleted: true };
+      return null;
     }
     if (!res.ok) return null;
     const data = await res.json();
+    return applyRoom(ledgerId, data);
+  } catch { return null; }
+}
+
+function applyRoom(ledgerId, data) {
+  try {
+    if (data.ledger?.id !== ledgerId || !Array.isArray(data.member_ids) || !data.member_ids.includes(loadSavedUser())) return null;
 
     // Update the ledger's member IDs + createdBy (may be missing from older local records)
     const ledgers = loadLedgers();
     const idx = ledgers.findIndex(l => l.id === ledgerId);
     if (idx >= 0) {
-      ledgers[idx].memberIds = data.member_ids || [];
+      ledgers[idx].memberIds = data.member_ids;
+      ledgers[idx].wholeRupees = data.whole_rupee_splits === true;
       if (data.ledger && data.ledger.created_by) {
         ledgers[idx].createdBy = data.ledger.created_by;
       }
@@ -702,7 +584,6 @@ export function upsertMembers(serverMembers) {
   if (!Array.isArray(serverMembers) || serverMembers.length === 0) return null;
   const members = loadMembers();
   const byId = new Map(members.map(m => [m.id, m]));
-  const byName = new Map(members.map(m => [m.name.toLowerCase(), m]));
   let changed = false;
   let returnedUserId = null;
 
@@ -713,38 +594,6 @@ export function upsertMembers(serverMembers) {
       // the local color was assigned at signup and is the user's identity.
       if (srv.name && existingById.name !== srv.name) { existingById.name = srv.name; changed = true; }
       // Color intentionally NOT updated from server
-      continue;
-    }
-    // Try to find by name (local member with different ID)
-    const existingByName = byName.get((srv.name || '').toLowerCase());
-    if (existingByName) {
-      const oldId = existingByName.id;
-      // Update this member's ID to match server
-      existingByName.id = srv.id;
-      // Color intentionally NOT updated from server — preserve local signup color
-      // Update bill payerIds
-      try {
-        const bills = JSON.parse(localStorage.getItem(BILLS_KEY));
-        if (Array.isArray(bills)) {
-          for (const b of bills) {
-            if (b.payerId === oldId) b.payerId = srv.id;
-            if (Array.isArray(b.splitAmongIds)) b.splitAmongIds = b.splitAmongIds.map(id => id === oldId ? srv.id : id);
-          }
-          localStorage.setItem(BILLS_KEY, JSON.stringify(bills));
-        }
-      } catch { /* ok */ }
-      // Update ledger member IDs
-      const ledgers = loadLedgers();
-      for (const l of ledgers) {
-        const idx = l.memberIds.indexOf(oldId);
-        if (idx >= 0) l.memberIds[idx] = srv.id;
-      }
-      saveLedgers(ledgers);
-      // Update session if this is the current user
-      if (loadSavedUser() === oldId) saveUser(srv.id);
-      byId.set(srv.id, existingByName);
-      byId.delete(oldId);
-      changed = true;
       continue;
     }
     // Brand new member — create local record (minimal, just enough to render).
@@ -778,94 +627,51 @@ function assignDefaultColor(takenColors) {
   return COLOR_PALETTE[Math.floor(Math.random() * COLOR_PALETTE.length)];
 }
 
-export async function refreshLedgerListMeta() {
-  try {
-    const ledgers = loadLedgers();
-    let changed = false;
-    for (const l of ledgers) {
-      if (l.createdBy) continue; // already have it
-      try {
-        const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(l.id)}`);
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (data.ledger && data.ledger.created_by) {
-          l.createdBy = data.ledger.created_by;
-          changed = true;
-        }
-      } catch { /* skip */ }
+export async function reconcileLedgersWithServer(userId, onRooms) {
+  if (!signedIn()) return false;
+  const res = await request(API_BASE + "/api/me/rooms");
+  if (!res.ok) return false;
+  const { rooms } = await res.json();
+  if (!Array.isArray(rooms) || loadSavedUser() !== userId) return false;
+  for (const room of rooms) {
+    if (room.deleted === true && !loadLedgers().find(l => l.id === room.id)?.offlineOnly) {
+      purgeLedgerEverywhere(room.id);
     }
-    if (changed) saveLedgers(ledgers);
-  } catch { /* ok */ }
-}
-
-/**
- * Server-truth reconciliation: for every locally cached ledger, ask the server
- * whether it still exists and whether this user is still a member. Ledgers
- * deleted by their admin (or memberships revoked) are purged locally so they
- * disappear on every device, not just the one that performed the delete.
- * Returns true if anything changed locally.
- */
-export async function reconcileLedgersWithServer(userId) {
-  let changed = false;
-  const ledgers = loadLedgers();
-  for (const l of ledgers) {
-    try {
-      const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(l.id)}`);
-      if (res.status === 404) {
-        if (!l.offlineOnly) {
-          // Skip offline-only ledgers: the server never knew them, so 404 is
-          // expected and does NOT mean they were deleted.
-          purgeLedgerEverywhere(l.id);
-          changed = true;
-        }
-        continue;
-      }
-      if (!res.ok) continue; // server unreachable / transient — keep local copy
-      const data = await res.json();
-      const memberIds = Array.isArray(data.member_ids) ? data.member_ids : [];
-      if (!memberIds.includes(userId)) {
-        // This account was removed from the ledger — drop it locally.
-        purgeLedgerEverywhere(l.id);
-        changed = true;
-      }
-    } catch { /* server unreachable — keep local copy */ }
   }
-  return changed;
+  const map = new Map(loadLedgers().map(room => [room.id, room]));
+  for (const room of rooms) {
+    if (room.deleted === false && validLedger(room) && room.memberIds.includes(userId)) map.set(room.id, room);
+  }
+  saveLedgers([...map.values()]);
+  onRooms?.(rooms);
+  return true;
 }
 
 // ── Delete Ledger (creator only, soft delete) ──────────────────────────
 
 /** Delete a ledger on the server (soft delete). Only the creator can do this. */
 export async function deleteLedger(ledgerId, userId) {
-  // Always remove from local state first (offline-first)
-  purgeLedgerEverywhere(ledgerId);
-
-  try {
-    // Ask the server to delete. The backend enforces creator-only using the
-    // real created_by it has on file — the client's user_id is just a claim.
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: userId }),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      console.error('[deleteLedger] API error:', res.status, body);
-      // Server rejected but local delete succeeded — still report ok
-      return { ok: true };
+  const local = loadLedgers().find(l => l.id === ledgerId);
+  if (local?.createdBy !== userId) return { ok: false, error: "Only the creator can delete this ledger." };
+  if (!local.offlineOnly) {
+    try {
+      const res = await request(API_BASE + '/api/rooms/' + encodeURIComponent(ledgerId), {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: userId }),
+      });
+      if (!res.ok || (await res.json()).ok !== true) throw new Error();
+    } catch {
+      return { ok: false, error: "Deletion could not be confirmed. Your copy was kept." };
     }
-    return { ok: true };
-  } catch (err) {
-    console.error('[deleteLedger] server error (local delete succeeded):', err.message);
-    // Server unreachable but local delete succeeded
-    return { ok: true };
   }
+  purgeLedgerEverywhere(ledgerId);
+  return { ok: true };
 }
 
 /** Fetch net balances for a ledger from the server (for delete warning). */
 export async function fetchBalances(ledgerId) {
   try {
-    const res = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/balances`);
+    const res = await request(`${API_BASE}/api/rooms/${encodeURIComponent(ledgerId)}/balances`);
     if (!res.ok) return null;
     const data = await res.json();
     // New shape carries `nets` in paise; legacy alias `balances` is rupees.
@@ -879,10 +685,10 @@ export async function fetchBalances(ledgerId) {
 // ── Session ────────────────────────────────────────────────────────────
 
 export function loadSavedUser() {
-  const id = localStorage.getItem(USER_KEY);
+  const id = sessionStorage.getItem(USER_KEY);
   return typeof id === "string" && id !== "" ? id : null;
 }
 
-export const saveUser = (id) => localStorage.setItem(USER_KEY, id);
+export const saveUser = (id) => sessionStorage.setItem(USER_KEY, id);
 
-export const clearUser = () => localStorage.removeItem(USER_KEY);
+export const clearUser = () => sessionStorage.removeItem(USER_KEY);

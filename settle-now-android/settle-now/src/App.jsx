@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { firstFreeColor } from "./config/people.js";
-import { hashPassword, makeSalt } from "./lib/auth.js";
+import { hashPassword } from "./lib/auth.js";
 import {
   loadBills,
   loadMembers,
@@ -12,19 +11,12 @@ import {
   createLedger,
   joinLedger,
   getLedgerMembers,
-  upsertMembers,
-  refreshLedger,
-  fetchBillsFromServer,
-  clearBillsOnServer,
-  loadAllBillsLocal,
-  BILLS_KEY,
+  syncRoom,
   deleteLedger,
-  refreshLedgerListMeta,
+  account, logout, signedIn,
   reconcileLedgersWithServer,
   isLocalAccount,
 } from "./lib/storage.js";
-import { genUuid } from "./lib/uid.js";
-import { toPaise } from "./lib/money.js";
 import AuthScreen from "./components/AuthScreen.jsx";
 import LedgerSelection from "./components/LedgerSelection.jsx";
 import ChatScreen from "./components/ChatScreen.jsx";
@@ -39,184 +31,115 @@ export default function App() {
   });
   const [selectedLedgerId, setSelectedLedgerId] = useState(null);
   const [view, setView] = useState("chat"); // "chat" | "monthlyTotals" | "monthlyHistory"
-  const [billsVersion, setBillsVersion] = useState(0);
+  const [, setBillsVersion] = useState(0);
   const [ledgerVersion, setLedgerVersion] = useState(0);
 
   const bills = selectedLedgerId ? loadBills(selectedLedgerId) : [];
-  const refreshBills = useCallback(() => setBillsVersion((v) => v + 1), []);
+
 
   useEffect(() => {
-    const handler = () => setBillsVersion((v) => v + 1);
+    const handler = () => { setMembers(loadMembers()); setBillsVersion(v => v + 1); };
     window.addEventListener("storage", handler);
     return () => window.removeEventListener("storage", handler);
   }, []);
 
   useEffect(() => {
-    saveMembers(members);
-  }, [members]);
+    const end = () => { setUserId(null); setSelectedLedgerId(null); };
+    window.addEventListener("session-ended", end);
+    return () => window.removeEventListener("session-ended", end);
+  }, []);
 
   useEffect(() => {
     if (userId) saveUser(userId);
     else clearUser();
   }, [userId]);
 
-  // Validate userId still exists in members — but don't clear immediately
-  // during join/create flows where members may be stale for one render cycle.
-  const userExists = userId && members.some((m) => m.id === userId);
+  const [sync, setSync] = useState("Loading");
+  const [revision, setRevision] = useState(0);
+  const refreshRoom = useCallback(() => {
+    setSync("Refreshing");
+    setRevision(value => value + 1);
+  }, []);
 
-  // Reset view when changing ledgers + refresh members from server
-  useEffect(() => {
-    setView("chat");
-    if (selectedLedgerId) {
-      refreshLedger(selectedLedgerId).then(() => {
-        setMembers(loadMembers());
-        setBillsVersion(v => v + 1);
-      });
-    }
-  }, [selectedLedgerId]);
-
-  // Poll server for new bills AND member-list changes every 5 seconds while a ledger is open.
-  // Member polling makes the member count update live on all devices when someone joins.
+  useEffect(() => { setView("chat"); }, [selectedLedgerId]);
   useEffect(() => {
     if (!selectedLedgerId) return;
+    const ledger = loadLedgers().find(item => item.id === selectedLedgerId);
+    if (!signedIn() || ledger?.offlineOnly) { setSync("Device only"); return; }
     let alive = true;
-    const poll = async () => {
+    let timer;
+    async function poll() {
+      const ok = await syncRoom(selectedLedgerId, () => alive).catch(() => false);
       if (!alive) return;
-      // ── members: refresh from server so joins show up without a manual reload ──
-      try {
-        const ledgerBefore = loadLedgers().find(x => x.id === selectedLedgerId);
-        const membersBefore = loadMembers();
-        const beforeKey = JSON.stringify([
-          ledgerBefore?.memberIds ?? [],
-          membersBefore.filter(m => ledgerBefore?.memberIds.includes(m.id)).map(m => [m.id, m.name, m.color]),
-        ]);
-        const refreshed = await refreshLedger(selectedLedgerId);
-        if (refreshed?.deleted) {
-          // Ledger was deleted by its admin on another device — drop out of it here too.
-          if (alive) setSelectedLedgerId(null);
-          return;
-        }
-        const ledgerAfter = loadLedgers().find(x => x.id === selectedLedgerId);
-        const membersAfter = loadMembers();
-        const afterKey = JSON.stringify([
-          ledgerAfter?.memberIds ?? [],
-          membersAfter.filter(m => ledgerAfter?.memberIds.includes(m.id)).map(m => [m.id, m.name, m.color]),
-        ]);
-        if (afterKey !== beforeKey) {
-          setMembers(loadMembers());
-        }
-      } catch { /* member poll is best-effort; bill poll below still runs */ }
-      // ── bills ──
-      const serverBills = await fetchBillsFromServer(selectedLedgerId);
-      if (!alive || !serverBills) return;
-      // Merge server bills into localStorage (skip duplicates)
-      const local = loadAllBillsLocal();
-      const localIds = new Set(local.map(b => b.id));
-      let changed = false;
-      for (const b of serverBills) {
-        if (!localIds.has(b.id)) {
-          // Ensure timestamps are numbers (server may return strings from PostgreSQL BIGINT)
-          if (typeof b.timestamp === 'string') b.timestamp = Number(b.timestamp);
-          if (typeof b.amount === 'string') b.amount = Number(b.amount);
-          // Canonical integer-paise amount from the server
-          if (typeof b.amount_paise !== 'number') {
-            b.amount_paise = toPaise(b.amount ?? 0);
-          }
-          local.push(b);
-          changed = true;
-        }
-      }
-      if (changed) {
-        localStorage.setItem(BILLS_KEY, JSON.stringify(local));
-        setBillsVersion(v => v + 1);
-      }
-    };
-    poll(); // initial fetch
-    const interval = setInterval(poll, 5000);
-    return () => { alive = false; clearInterval(interval); };
-  }, [selectedLedgerId]);
+      setSync(ok ? "Synced" : "Offline · showing saved data");
+      if (ok) setMembers(loadMembers());
+      timer = setTimeout(poll, 3000);
+    }
+    poll();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [selectedLedgerId, revision]);
 
-  // Only accounts created on THIS device (with credentials) can be signed
-  // into here. Server-known members (friends from other devices) exist in the
-  // list for balances/bubbles only — they are never offered as login options.
+  // Previous device-only logins remain available as read-only archives.
   const localAccounts = members.filter(isLocalAccount);
 
-  const createMember = (name, password) => {
-    const clean = name.trim();
-    // Uniqueness vs ALL members — if a server-known member (friend) already
-    // uses the name, creating a second record with it could never merge.
-    if (members.some((m) => m.name.toLowerCase() === clean.toLowerCase())) return null;
-    const salt = makeSalt();
-    const member = {
-      id: genUuid(),
-      name: clean,
-      color: firstFreeColor(members.map((m) => m.color)),
-      salt,
-      passwordHash: hashPassword(password, salt),
-      isLocalAccount: true,
-      joinedAt: Date.now(),
-    };
-    setMembers((prev) => [...prev, member]);
+  async function access(mode, name, password) {
+    const member = await account(mode, name, password);
+    if (member) setMembers(loadMembers());
     return member;
-  };
+  }
 
-  const authenticate = (name, password) => {
-    const clean = name.trim().toLowerCase();
-    const member = localAccounts.find((m) => m.name.toLowerCase() === clean);
-    if (!member || member.passwordHash !== hashPassword(password, member.salt)) return null;
-    return member;
-  };
+  async function authenticate(name, password, device) {
+    if (!device) return access("login", name, password);
+    const member = localAccounts.find(m => m.name.toLowerCase() === name.trim().toLowerCase());
+    return member && member.passwordHash === hashPassword(password, member.salt) ? member : null;
+  }
 
   const deleteAccount = (memberId) => {
     // Deleting an account only makes sense for accounts that live on this
     // device — server-known members (friends) are just stubs for rendering.
     const target = members.find((m) => m.id === memberId);
     if (!target || !isLocalAccount(target)) return;
-    setMembers((prev) => prev.filter((m) => m.id !== memberId));
+    const remaining = members.filter(m => m.id !== memberId);
+    saveMembers(remaining);
+    setMembers(remaining);
     if (userId === memberId) {
       setUserId(null);
       setSelectedLedgerId(null);
     }
   };
 
-  const handleCreateLedger = async (name) => {
-    const result = await createLedger(name, userId, me?.name);
-    // Refresh members from localStorage (upsertMembers already wrote there)
+  const handleCreateLedger = async name => {
+    const ledger = await createLedger(name);
     setMembers(loadMembers());
-    // If server assigned a different UUID, update session
-    if (result.dbUserId && result.dbUserId !== userId) {
-      setUserId(result.dbUserId);
-    }
-    return result.ledger;
-  };
-  const handleJoinLedger = async (code) => {
-    const result = await joinLedger(code, userId, me?.name);
-    if (result === null || result === "full" || result === "unreachable") return result;
-    // Server may have just reported the ledger deleted (race: admin deleted
-    // it between lookup and join) — joinLedger purges it locally in that case.
-    if (result.deleted) return null;
-    // Refresh members from localStorage (upsertMembers already wrote all server members)
-    setMembers(loadMembers());
-    // If server assigned a different UUID, update session
-    if (result.dbUserId && result.dbUserId !== userId) {
-      setUserId(result.dbUserId);
-    }
-    return result.ledger;
+    return ledger;
   };
 
-  // Background-refresh createdBy for any older local ledgers missing it,
-  // and reconcile with the server: ledgers deleted by their admin (or where
-  // this account was removed) disappear here too, on every device.
+  const handleJoinLedger = async code => {
+    const ledger = await joinLedger(code);
+    setMembers(loadMembers());
+    return ledger;
+  };
+
+  const [listState, setListState] = useState("");
   useEffect(() => {
-    if (!selectedLedgerId && userId) {
-      (async () => {
-        await refreshLedgerListMeta();
-        const changed = await reconcileLedgersWithServer(userId);
-        if (changed) setMembers(loadMembers());
-        setLedgerVersion(v => v + 1);
-      })();
-    }
-  }, [selectedLedgerId, userId]);
+    if (selectedLedgerId || !userId || !signedIn()) return;
+    let alive = true;
+    setListState("Checking ledgers…");
+    reconcileLedgersWithServer(userId, rooms => {
+      const link = new URLSearchParams(location.search);
+      const id = link.get("room");
+      if (!alive || !id) return;
+      if (rooms.some(room => room.id === id && !room.deleted && room.memberIds.includes(userId))) {
+        setSync("Loading");
+        setSelectedLedgerId(id);
+      } else {
+        history.replaceState(null,"","/");
+      }
+    }).catch(() => false).then(ok => {
+      if (alive) setListState(ok ? "" : "Offline · showing saved ledgers");
+    });
+    return () => { alive = false; };
+  }, [selectedLedgerId, userId, ledgerVersion]);
 
   // ── Routing ────────────────────────────────────────────────────────
 
@@ -227,7 +150,7 @@ export default function App() {
       <AuthScreen
         members={localAccounts}
         onSelect={setUserId}
-        onCreate={createMember}
+        onCreate={(name, password) => access("signup", name, password)}
         onAuthenticate={authenticate}
         onDeleteAccount={deleteAccount}
       />
@@ -236,16 +159,15 @@ export default function App() {
 
   if (!selectedLedgerId) {
     const ledgers = loadLedgers();
-    // eslint-disable-next-line no-unused-expressions
-    ledgerVersion; // reference so lint doesn't complain — forces re-read after refresh
-    // reconcileLedgersWithServer (above) already purged ledgers deleted by
-    // their admin, so what's on disk is exactly what still exists.
     return (
       <LedgerSelection
         user={me}
         ledgers={ledgers}
+        device={!signedIn()}
+        listState={listState}
+        retry={() => setLedgerVersion(value => value + 1)}
         members={members}
-        onSelectLedger={setSelectedLedgerId}
+        onSelectLedger={id => { setSync("Loading"); setSelectedLedgerId(id); }}
         onCreateLedger={handleCreateLedger}
         onJoinLedger={handleJoinLedger}
         onDeleteLedger={async (ledgerId) => {
@@ -258,6 +180,7 @@ export default function App() {
           return result;
         }}
         onLogout={() => {
+          logout();
           setUserId(null);
           setSelectedLedgerId(null);
         }}
@@ -304,17 +227,14 @@ export default function App() {
     <ChatScreen
       user={me}
       members={ledgerMembers}
-      ledger={currentLedger}
+      ledger={signedIn() ? currentLedger : { ...currentLedger, offlineOnly: true }}
       bills={bills}
-      onRefreshBills={refreshBills}
+      sync={sync}
+      onRefreshBills={refreshRoom}
       onBack={() => setSelectedLedgerId(null)}
       onLogout={() => {
         setUserId(null);
         setSelectedLedgerId(null);
-      }}
-      onClear={() => {
-        clearBillsOnServer(selectedLedgerId);
-        refreshBills();
       }}
       onMonthlyTotals={() => setView("monthlyTotals")}
       onMonthlyHistory={() => setView("monthlyHistory")}

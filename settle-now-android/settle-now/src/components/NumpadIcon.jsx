@@ -8,7 +8,7 @@ export default function NumpadIcon({ onClick, accentHex }) {
       type="button"
       onClick={onClick}
       aria-label="Record an expense"
-      className="fixed right-4 bottom-6 z-40 flex h-14 w-14 items-center justify-center rounded-full shadow-lg transition active:scale-95"
+      className="fixed right-4 bottom-[calc(1.5rem+env(safe-area-inset-bottom))] z-40 flex h-14 w-14 items-center justify-center rounded-full shadow-lg transition active:scale-95"
       style={{ backgroundColor: accentHex, color: fg }}
     >
       {/* Numpad grid icon */}

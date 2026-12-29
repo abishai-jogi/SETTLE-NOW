@@ -97,3 +97,12 @@ CREATE TABLE IF NOT EXISTS conflict_log (
     logged_at         BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conflict_log_entity ON conflict_log (entity_type, entity_id);
+
+-- Legacy device accounts have no login name. Never claim one by display name.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS login_name TEXT UNIQUE;
+CREATE TABLE IF NOT EXISTS login_sessions (
+    digest TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_invite_code ON rooms(invite_code) WHERE NOT is_deleted;

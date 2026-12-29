@@ -1,8 +1,9 @@
+import DeviceControls from "./DeviceControls.jsx";
 import { useState } from "react";
 import Avatar from "./Avatar.jsx";
 import Footer from "./Footer.jsx";
 import { tint } from "../lib/format.js";
-import { fetchBalances, getLedgerMembers } from "../lib/storage.js";
+import { fetchBalances } from "../lib/storage.js";
 
 function InviteChip({ code }) {
   const [copied, setCopied] = useState(false);
@@ -43,12 +44,13 @@ export default function LedgerSelection({
   onCreateLedger,
   onJoinLedger,
   onDeleteLedger,
-  onLogout,
+  onLogout, device, listState, retry,
 }) {
   const [mode, setMode] = useState(null); // null | "create" | "join"
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
+  const [joining, setJoining] = useState(false);
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState(null); // ledger id being deleted
   const [deleteError, setDeleteError] = useState("");
@@ -73,7 +75,7 @@ export default function LedgerSelection({
       }
     } catch (err) {
       console.error("Create ledger failed:", err);
-      setError("Failed to create ledger. Check your browser and try again.");
+      setError("Creation unconfirmed. Check your connection and ledger list before retrying.");
     } finally {
       setCreating(false);
     }
@@ -88,6 +90,7 @@ export default function LedgerSelection({
       return;
     }
     try {
+      setJoining(true);
       const result = await onJoinLedger(c);
       if (result === null) {
         setError("No ledger found with that code.");
@@ -101,7 +104,7 @@ export default function LedgerSelection({
     } catch (err) {
       console.error("Join ledger failed:", err);
       setError("Failed to join ledger. Check your connection and try again.");
-    }
+    } finally { setJoining(false); }
   };
 
   const handleDelete = async (ledger) => {
@@ -127,7 +130,7 @@ export default function LedgerSelection({
   return (
     <div className="paper flex min-h-screen flex-col items-center px-4 py-8">
       {/* Header */}
-      <div className="mb-8 text-center">
+      <div className="mb-2 text-center">
         <div className="flex items-center justify-center gap-3">
           <Avatar person={user} size="md" />
           <div className="text-left">
@@ -142,11 +145,13 @@ export default function LedgerSelection({
           Your Ledgers
         </h2>
         <p className="mt-1 text-sm italic text-faded">
-          Create a new ledger or join one with an invite code.
+          {device ? "Device archive · read only. Sign out to use a shared account." : "Create a new ledger or join one with an invite code."}
         </p>
       </div>
 
-      {/* Create / Join Actions */}
+      {!device && <DeviceControls />}
+      {!device && listState && <p role="status">{listState} <button className="underline" onClick={retry}>Refresh</button></p>}
+      {!device && <>
       <div className="w-full max-w-sm space-y-3">
         <button
           type="button"
@@ -189,6 +194,7 @@ export default function LedgerSelection({
             autoFocus
             value={name}
             onChange={(e) => setName(e.target.value)}
+            maxLength={100}
             placeholder="Ledger name"
             className="w-full rounded-lg border border-charcoal/25 bg-ivory px-4 py-3 font-body text-lg text-charcoal outline-none transition placeholder:text-faded/50 focus:border-gold"
           />
@@ -222,17 +228,18 @@ export default function LedgerSelection({
             <p className="text-center text-sm italic text-wine">{error}</p>
           )}
           <p className="text-center text-[11px] italic text-faded">
-            Joining uses the internet once; everything else works offline.
+            Sharing and recording payments require a connection.
           </p>
           <button
-            type="submit"
+            type="submit" disabled={joining}
             className="w-full rounded-lg bg-charcoal py-3 text-xs font-semibold uppercase tracking-[0.25em] text-ivory shadow transition enabled:hover:bg-black enabled:active:scale-[0.99]"
           >
-            Join & Enter
+            {joining ? "Joining…" : "Join & Enter"}
           </button>
         </form>
       )}
 
+      </>}
       {/* Existing Ledgers List */}
       {myLedgers.length > 0 && (
         <div className="mt-8 w-full max-w-sm">
@@ -241,8 +248,8 @@ export default function LedgerSelection({
           </p>
           <div className="space-y-2">
             {myLedgers.map((ledger) => {
-              const isCreator = ledger.createdBy === user.id;
-              const memberCount = getLedgerMembers(ledger, members).length;
+              const isCreator = !device && ledger.createdBy === user.id;
+              const memberCount = ledger.memberIds.length;
               return (
                 <div key={ledger.id} className="group relative">
                   <button
@@ -259,7 +266,7 @@ export default function LedgerSelection({
                           {memberCount} member{memberCount !== 1 ? "s" : ""}
                           {" · "}
                           <span className="font-mono text-[10px] tracking-wider text-gold">
-                            {ledger.inviteCode}
+                            {device || ledger.offlineOnly ? "Device only" : ledger.inviteCode}
                           </span>
                         </p>
                       </div>

@@ -25,7 +25,12 @@ const { default: app } = await import("./app.js");
 // they are written idempotent (ADD COLUMN IF NOT EXISTS / guarded constraints),
 // so existing deployed databases upgrade in place on boot.
 async function ensureSchema() {
-    const { query } = await import("./db.js");
+    const { query, usesPrivateSchema } = await import("./db.js");
+    if (usesPrivateSchema()) {
+        // Cloud DDL is applied once using db/supabase-start.sql.
+        await query("SELECT 1 FROM login_sessions,ledger_requests,push_devices,push_events,upi_claims,upi_profiles LIMIT 0");
+        return;
+    }
     const schemaPath = path.join(here, "..", "db", "schema.sql");
     const sql = fs.readFileSync(schemaPath, "utf8");
     await query(sql);
@@ -50,10 +55,16 @@ const port =
 try {
     await ensureSchema();
 } catch (err) {
-    console.error("[schema] bootstrap failed:", err.message);
-    console.error("[schema] server will start anyway — check DATABASE_URL if queries fail");
+    console.error("[schema] bootstrap failed:", err.code);
+    process.exit(1);
 }
-app.listen(port, '0.0.0.0', () => {
-    console.log(`Settle Now sync server listening on http://localhost:${port}`);
-    console.log(`  (LAN access: http://0.0.0.0:${port})`);
+const host = process.env.HOST || (process.env.PORT ? "0.0.0.0" : "127.0.0.1");
+if (process.env.LOCAL_PREVIEW === "1" && host === "127.0.0.1") {
+    const { default: express } = await import("express");
+    const assets = process.env.LOCAL_PREVIEW_DIST || path.resolve(here, "../../settle-now-android/settle-now/dist");
+    app.use(express.static(assets));
+}
+app.listen(port, host, () => {
+    console.log(`Settle Now sync server listening on http://${host}:${port}`);
+
 });

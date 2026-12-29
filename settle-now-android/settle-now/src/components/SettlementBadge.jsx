@@ -8,14 +8,14 @@
  */
 export default function SettlementBadge({ status, partiallySettled, onClick }) {
   const bg =
-    status === "settled" ? "#4f6f52" : status === "owes" ? "#7a1e2a" : "#a98548";
+    status === "settled" ? "#4f6f52" : status === "owes" ? "#7a1e2a" : "#77581f";
   const dot = status === "settled" ? "✓" : status === "owes" ? "↓" : "↑";
   return (
     <button
       type="button"
       onClick={onClick}
       aria-label="Settlement status"
-      className="fixed left-4 top-[7rem] z-40 flex items-center gap-1.5 rounded-full px-3 py-1.5 shadow-lg transition active:scale-95"
+      className="absolute left-4 top-2.5 flex items-center gap-1.5 rounded-full border border-white/30 px-3 py-1.5 before:absolute before:-inset-y-2 before:inset-x-0 shadow-[0_5px_12px_-3px_rgba(40,26,15,0.38),inset_0_1px_0_rgba(255,255,255,0.18)] transition-transform hover:-translate-y-0.5 active:scale-95"
       style={{ backgroundColor: bg, color: "#f6f1e7" }}
     >
       {partiallySettled ? (
@@ -29,8 +29,8 @@ export default function SettlementBadge({ status, partiallySettled, onClick }) {
       ) : (
         <span className="text-xs font-bold leading-none">{dot}</span>
       )}
-      <span className="text-[9px] font-semibold uppercase tracking-[0.12em] leading-none">
-        {partiallySettled ? "Settling" : "STLMNT STS"}
+      <span className="text-[9px] font-semibold uppercase tracking-[0.1em] leading-none">
+        {partiallySettled ? "Settling" : "Settle"}
       </span>
     </button>
   );

@@ -5,7 +5,10 @@ const INR = new Intl.NumberFormat("en-IN", {
   maximumFractionDigits: 2,
 });
 
-export const money = (n) => INR.format(n);
+const WHOLE_INR = new Intl.NumberFormat("en-IN", {
+  style: "currency", currency: "INR", maximumFractionDigits: 0, minimumFractionDigits: 0,
+});
+export const money = n => (Number.isInteger(n) ? WHOLE_INR : INR).format(n);
 
 export const clock = (ts) =>
   new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
