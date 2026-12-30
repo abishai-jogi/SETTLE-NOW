@@ -1,4 +1,5 @@
 import {useRef,useState} from "react";
+import {RecoverySettings} from "./Recovery.jsx";
 import {paymentApi} from "../lib/storage.js";
 
 export default function UpiProfile() {
@@ -7,8 +8,10 @@ export default function UpiProfile() {
   const [ready,setReady]=useState(false);
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState("");
+  const [opened,setOpened]=useState(false);
   async function open(){
     setMessage(""); setReady(false); setValue(""); setBusy(true);
+    setOpened(true);
     dialog.current.showModal();
     try {
       const {vpa}=await paymentApi("/me/upi");
@@ -29,8 +32,8 @@ export default function UpiProfile() {
   }
   return <>
     <button onClick={open} disabled={busy} className="min-h-11">Profile settings</button>
-    <dialog ref={dialog} onClose={()=>setValue("")} aria-label="Profile settings"
-      className="m-auto w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-ivory p-5 text-left not-italic text-charcoal shadow-xl backdrop:bg-charcoal/50">
+    <dialog ref={dialog} onClose={()=>{setValue("");setOpened(false);}} aria-label="Profile settings"
+      className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl bg-ivory p-5 text-left not-italic text-charcoal shadow-xl backdrop:bg-charcoal/50">
       <form onSubmit={save} className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-xl">Profile settings</h2>
@@ -46,6 +49,7 @@ export default function UpiProfile() {
         {message && <p role="status">{message}</p>}
         <button disabled={!ready || busy} className="w-full rounded-lg bg-sage p-3 text-ivory disabled:opacity-50">{busy?"Please wait…":"Save UPI ID"}</button>
       </form>
+      {opened && <RecoverySettings/>}
     </dialog>
   </>;
 }

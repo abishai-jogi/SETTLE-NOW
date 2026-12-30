@@ -26,6 +26,7 @@ self.addEventListener("push", e => e.waitUntil((async () => {
     declined:"Your payment claim was declined.",
     voided:"A payment record was voided.",
     expense:"A shared expense was recorded.",
+    edited:"A shared expense was edited.",
     claimed:"A payment needs your confirmation.",
     payment:"A payment was recorded.",
     partial:"A partial payment was recorded.",
@@ -37,7 +38,7 @@ self.addEventListener("push", e => e.waitUntil((async () => {
     tag, renotify:false, body, icon:"/icon-192.png", data:{room,entry}
   });
   const windows=await self.clients.matchAll({type:"window"});
-  for (const client of windows) client.postMessage({type:"inbox-changed"});
+  for (const client of windows) client.postMessage({type:"inbox-changed",room});
 })()));
 self.addEventListener("notificationclick", e => {
   e.notification.close();

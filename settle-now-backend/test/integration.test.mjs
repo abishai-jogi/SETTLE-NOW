@@ -44,6 +44,9 @@ await query(fs.readFileSync(path.join(here, "..", "migrations", "002_split_settl
 await query(fs.readFileSync(path.join(here,"..","migrations","003_delivery.sql"),"utf8"));
 await query(fs.readFileSync(path.join(here,"..","migrations","004_upi.sql"),"utf8"));
 await query(fs.readFileSync(path.join(here,"..","migrations","005_notifications.sql"),"utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","006_recovery.sql"),"utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","007_expense_edits.sql"),"utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","008_recurring.sql"),"utf8"));
 await query("TRUNCATE conflict_log, settlements, expense_participants, expenses, room_members, rooms, users CASCADE");
 
 // ── HTTP harness ──
@@ -53,10 +56,10 @@ const PORT = server.address().port;
 const BASE = `http://127.0.0.1:${PORT}/api`;
 
 const tokens = new Map();
-async function api(method, url, body, token = tokens.get(body?.paid_by || body?.from_user || bob)) {
+async function api(method, url, body, token = tokens.get(body?.paid_by || body?.from_user || bob),headers={}) {
   const res = await fetch(`${BASE}${url}`, {
     method,
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+    headers: { "Content-Type": "application/json", ...headers, ...(token ? { Authorization: "Bearer " + token } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await res.json().catch(() => ({}));
@@ -619,6 +622,183 @@ await test("Private inbox, joins, room mute, quiet hours, notification test and 
     for(const user of [alice,bob]) assert.equal((await act(user,"POST","/push/test",{endpoint})).status,429);
     assert.equal((await act(bob,"POST","/push/disable",{endpoint})).status,204);
   } finally {delete process.env.VAPID_PRIVATE_KEY;}
+});
+
+await test("Recovery requires proof, rotates once and revokes all sessions without losing rooms",async()=>{
+  const name="Recover "+uuid(), password=uuid();
+  const signup=await api("POST","/auth/signup",{name,password},null);
+  const {user,token}=signup.body;
+  const second=(await api("POST","/auth/login",{name,password},null)).body.token;
+  const ledger=(await api("POST","/rooms/create",{name:"Keep me"},token)).body.ledger;
+  const generate=(pw,t=token)=>api("POST","/me/recovery-code",{password:pw},t);
+  assert.equal((await generate(password,null)).status,401);
+  assert.equal((await generate(uuid())).status,400);
+  const old=(await generate(password)).body.recoveryCode;
+  const code=(await generate(password)).body.recoveryCode;
+  assert.notEqual(old,code);
+  const stored=(await query("SELECT recovery_digest FROM users WHERE id=$1",[user.id])).rows[0];
+  assert.equal(stored.recovery_digest,crypto.createHash("sha256").update(code).digest("hex"));
+  const next=uuid();
+  const reset=(changes={})=>api("POST","/auth/reset",{name,code,password:next,...changes},null);
+  const invalid=await reset({code:old});
+  assert.equal(invalid.status,400);
+  assert.deepEqual((await reset({name:uuid()})).body,invalid.body);
+  assert.equal((await reset({code:ledger.invite_code})).status,400);
+  assert.equal((await reset({password:"short"})).status,400);
+  assert.equal((await api("GET","/auth/session",null,second)).status,200);
+  const results=await Promise.all([reset(),reset({name:name.toUpperCase(),code:code.toLowerCase().replaceAll("-","")})]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,400]);
+  const success=results.find(r=>r.status===200).body;
+  assert.ok(success.recoveryCode && success.recoveryCode!==code && !success.token);
+  assert.equal((await reset()).status,400);
+  for(const t of [token,second])assert.equal((await api("GET","/auth/session",null,t)).status,401);
+  assert.equal((await api("POST","/auth/login",{name,password},null)).status,401);
+  const login=await api("POST","/auth/login",{name,password:next},null);
+  assert.equal(login.body.user.id,user.id);
+  assert.equal((await api("GET","/me/rooms",null,login.body.token)).body.rooms[0].id,ledger.id);
+  assert.equal((await reset({code:success.recoveryCode,password:uuid()})).status,200);
+});
+
+await test("Monthly schedules are payer-only, calendar-based and atomic across devices", async()=>{
+  const ledger=(await api("POST","/rooms/create",{name:"Rent"},tokens.get(alice))).body.ledger;
+  const path="/rooms/"+ledger.id;
+  await api("POST","/rooms/join",{invite_code:ledger.invite_code},tokens.get(bob));
+  const snapshot=async(user=alice)=>(await api("GET",path+"/snapshot",null,tokens.get(user))).body;
+  const manage=async(body,user=alice)=>(await api("POST",path+"/recurring",body,tokens.get(user))).status;
+  const expense={expense_id:uuid(),paid_by:alice,amount_paise:90000,description:"Rent",participant_ids:[alice,bob]};
+  assert.equal((await api("POST",path+"/expenses",expense)).status,200);
+  const start={action:"start",source:expense.expense_id,day:31};
+  assert.equal(await manage({...start,day:32}),422);
+  assert.equal(await manage(start,bob),409);
+  assert.equal(await manage(start),200);
+  assert.equal(await manage(start),409);
+  assert.deepEqual((await snapshot(bob)).schedules,[]);
+  const [first]=(await snapshot()).schedules;
+  assert.equal(first.ready,false);
+  const post=(occurrence,expense_id=uuid())=>api("POST",path+"/expenses",{...expense,expense_id,occurrence});
+  assert.equal((await post(first)).status,409);
+  const due=async month=>{
+    await query("UPDATE recurring_expenses SET next_month=$1 WHERE source_id=$2",[month,start.source]);
+    return (await snapshot()).schedules[0];
+  };
+  assert.equal((await due("2096-02-01")).date,"2096-02-29");
+  assert.equal((await due("2097-02-01")).date,"2097-02-28");
+  await query("UPDATE recurring_expenses SET day_of_month=1 WHERE source_id=$1",[start.source]);
+  const feb=await due("2020-02-01");
+  assert.ok(feb.date.endsWith("-01") && !feb.date.startsWith("2020-"));
+  assert.equal(await manage({...feb,action:"skip"},bob),409);
+  assert.equal(await manage({...feb,action:"skip"}),200);
+  assert.equal((await snapshot()).bills.length,1);
+  const occurrence=await due("2021-02-01");
+  assert.equal(occurrence.ready,true);
+  const ids=[uuid(),uuid()];
+  const attempts=await Promise.all(ids.map(id=>post(occurrence,id)));
+  assert.deepEqual(attempts.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await post(occurrence,ids[attempts.findIndex(r=>r.status===200)])).status,200);
+  const result=await snapshot();
+  assert.equal(result.bills.length,2);
+  assert.equal(result.balances.nets[alice],90000);
+  assert.equal(result.schedules[0].ready,false);
+  assert.equal(await manage({...result.schedules[0],action:"stop"}),200);
+  assert.deepEqual((await snapshot()).schedules,[]);
+  assert.equal((await snapshot()).bills.length,2);
+});
+
+await test("Snapshot versions are isolated, idempotent and revoked on deletion",async()=>{
+  const ledger=(await api("POST","/rooms/create",{name:"Sync room"},tokens.get(alice))).body.ledger;
+  const path="/rooms/"+ledger.id;
+  const snapshot=(user,version="")=>api("GET",path+"/snapshot",null,tokens.get(user),{"X-Ledger-Version":version});
+  const version=result=>result.headers.get("X-Ledger-Version");
+  const initial=version(await snapshot(alice));
+  assert.ok(initial);
+  assert.equal((await snapshot(alice,initial)).status,204);
+  assert.equal((await snapshot(bob,initial)).status,403);
+  await api("POST","/rooms/join",{invite_code:ledger.invite_code},tokens.get(bob));
+  const joined=await snapshot(alice,initial);
+  assert.equal(joined.status,200);
+  assert.equal(joined.body.members.length,2);
+  const before=await snapshot(bob,version(joined));
+  assert.equal(before.status,200);
+  const data={expense_id:uuid(),paid_by:alice,amount_paise:200,participant_ids:[alice,bob]};
+  assert.equal((await api("POST",path+"/expenses",data)).status,200);
+  const changed=await snapshot(bob,version(before));
+  assert.equal(changed.status,200);
+  assert.equal(changed.body.bills.length,1);
+  assert.equal((await api("POST",path+"/expenses",data)).status,200);
+  assert.equal((await snapshot(bob,version(changed))).status,204);
+  assert.equal((await api("DELETE",path,null,tokens.get(alice))).status,200);
+  assert.equal((await snapshot(bob,version(changed))).status,403);
+});
+
+await test("Payer edits, exact history, concurrent retries, membership and settled balances",async()=>{
+  const act=(who,method,path,data)=>api(method,path,data,tokens.get(who));
+  const ledger=(await act(alice,"POST","/rooms/create",{name:"Corrections"})).body.ledger;
+  const root="/rooms/"+ledger.id;
+  for(const who of [bob,carol])await act(who,"POST","/rooms/join",{invite_code:ledger.invite_code});
+  const id=uuid();
+  const path=root+"/expenses/"+id;
+  const original={expense_id:id,paid_by:alice,amount_paise:20000,description:"Milk",participant_ids:[alice,bob]};
+  assert.equal((await act(alice,"POST",root+"/expenses",original)).status,200);
+  const snap=async()=> (await act(bob,"GET",root+"/snapshot")).body;
+  const history=async()=> (await act(carol,"GET",path+"/history")).body.edits;
+  const first=(await snap()).bills[0];
+  const edit=(fields,who=alice)=>act(who,"PATCH",path,fields);
+  const change={request_id:uuid(),revision:0,description:"Curd",amount_paise:30000,
+    participant_ids:[bob,carol],split_type:"EXACT",
+    shares:[{user_id:bob,amount_paise:18000},{user_id:carol,amount_paise:12000}]};
+  assert.equal((await edit(change,bob)).status,403);
+  assert.equal((await act(dave,"GET",path+"/history")).status,403);
+  assert.equal((await edit({...change,participant_ids:[bob,dave],split_type:"EQUAL"})).status,403);
+  assert.equal((await edit({...change,amount_paise:20000})).status,422);
+  assert.equal((await history()).length,0);
+  const results=await Promise.all([edit(change),edit(change)]);
+  assert.deepEqual(results.map(x=>x.status),[200,200]);
+  assert.equal((await edit({...change,description:"Rice"})).status,409);
+  assert.equal((await edit({...change,request_id:uuid()})).status,409);
+  const after=await snap();
+  assert.equal(after.bills[0].timestamp,first.timestamp);
+  assert.equal(after.bills[0].revision,1);
+  assert.equal(after.bills[0].payerParticipates,false);
+  assert.equal(after.balances.nets[bob],-18000);
+  assert.equal(after.balances.nets[carol],-12000);
+  const [row]=await history();
+  assert.equal(row.previous.description,"Milk");
+  assert.equal(row.previous.amount,20000);
+  assert.equal(row.replacement.amount,30000);
+  assert.equal(row.editor,alice);
+  assert.equal((await act(bob,"POST",root+"/settlements",{from_user:bob,to_user:alice,settlement_id:uuid(),amount_paise:15000})).status,200);
+  const second={revision:1,request_id:uuid(),description:"Milk",split_type:"EQUAL",amount_paise:20000,participant_ids:[alice,bob]};
+  const claims=await query(`INSERT INTO upi_claims(id,room_id,payer,recipient,amount_paise,state,created_at)
+    VALUES ($1,$2,$3,$4,3000,'WAITING',$5) RETURNING id`,[uuid(),ledger.id,bob,alice,Date.now()]);
+  assert.equal((await edit(second)).body.error,"awaiting_confirmation");
+  assert.equal((await history()).length,1);
+  assert.equal((await snap()).balances.nets[bob],-3000);
+  await query("UPDATE upi_claims SET state='CANCELLED' WHERE id=$1",[claims.rows[0].id]);
+  assert.equal((await edit(second)).status,200);
+  const settled=await snap();
+  assert.equal(settled.balances.nets[bob],5000);
+  assert.equal(settled.balances.nets[alice],-5000);
+  assert.equal(settled.balances.nets[carol]??0,0);
+  assert.equal(settled.settlements.length,1);
+  const raced=await Promise.all(["Tea","Coffee"].map(description=>edit({revision:2,request_id:uuid(),description})));
+  assert.deepEqual(raced.map(r=>r.status).sort(),[200,409]);
+  const edits=await history();
+  assert.equal(edits.length,3);
+  assert.deepEqual(edits[0].previous,edits[1].replacement);
+  assert.deepEqual(edits[0].replacement.shares,edits[0].previous.shares);
+  const alerts=await query("SELECT user_id FROM notifications WHERE kind='edited' AND entry_id=$1",[id]);
+  assert.equal(alerts.rows.filter(r=>r.user_id===bob).length,3);
+  assert.equal(alerts.rows.filter(r=>r.user_id===carol).length,2);
+  assert.ok(!alerts.rows.some(r=>r.user_id===alice));
+  const weighted={request_id:uuid(),revision:3,description:"Groceries",amount_paise:10100,
+    participant_ids:[bob,carol],split_type:"SHARES",shares:[{user_id:bob,weight:1},{user_id:carol,weight:2}]};
+  assert.equal((await edit(weighted)).status,200);
+  const prior=(await snap()).bills[0];
+  assert.equal((await edit({request_id:uuid(),revision:4,description:"Vegetables"})).status,200);
+  const renamed=(await snap()).bills[0];
+  assert.deepEqual(renamed.shares_paise,prior.shares_paise);
+  assert.equal(renamed.splitType,"SHARES");
+  assert.equal(renamed.description,"Vegetables");
 });
 
 /* ── cleanup ── */

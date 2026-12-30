@@ -3,7 +3,7 @@
   "framework": null,
   "regions": ["icn1"],
   "installCommand": "npm ci --prefix settle-now-backend && npm ci --prefix settle-now-android/settle-now",
-  "buildCommand": "VITE_API_BASE= VITE_STORAGE_NAMESPACE=supabase-v1 npm run build --prefix settle-now-android/settle-now",
+  "buildCommand": "VITE_API_BASE= VITE_STORAGE_NAMESPACE=supabase-v1 npm run build --prefix settle-now-android/settle-now && node scripts/release-008.mjs",
   "outputDirectory": "settle-now-android/settle-now/dist",
   "rewrites": [
     {

@@ -47,6 +47,29 @@ export async function query(text, params) {
     return getPool().query(text, params);
 }
 
+// Resolve required tables and columns without reading application rows.
+// Separate subqueries avoid planning a large cross join on each health check.
+export function verifySchema(run = query) {
+    return run(`SELECT
+        (SELECT recovery_digest FROM users LIMIT 0),
+        (SELECT updated_at FROM rooms LIMIT 0),
+        (SELECT joined_at FROM room_members LIMIT 0),
+        (SELECT revision FROM expenses LIMIT 0),
+        (SELECT share_cents FROM expense_participants LIMIT 0),
+        (SELECT status FROM settlements LIMIT 0),
+        (SELECT digest FROM login_sessions LIMIT 0),
+        (SELECT fingerprint FROM ledger_requests LIMIT 0),
+        (SELECT last_test FROM push_devices LIMIT 0),
+        (SELECT claimed_at FROM push_events LIMIT 0),
+        (SELECT state FROM upi_claims LIMIT 0),
+        (SELECT revision FROM upi_profiles LIMIT 0),
+        (SELECT read_at FROM notifications LIMIT 0),
+        (SELECT reminders FROM notification_settings LIMIT 0),
+        (SELECT replacement FROM expense_edits LIMIT 0),
+        (SELECT next_month FROM recurring_expenses LIMIT 0)
+        LIMIT 0`);
+}
+
 /**
  * Run `fn` inside a transaction; rolls back on throw.
  * Used so a rejected expense allocation writes NOTHING (acceptance #12).

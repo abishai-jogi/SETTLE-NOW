@@ -28,26 +28,29 @@ const MODES = [
  * onSend receives a canonical bill:
  * { amount_paise, description, splitType, payerParticipates, splitAmongIds, shares[] }
  */
-export default function ExpenseSheet({ user, members, onSend, onClose, saving, sync }) {
-  const [draft, setDraft] = useState(""); // rupee-string amount, owned here
-  const [step, setStep] = useState("amount"); // amount → split → purpose
-  const [purpose, setPurpose] = useState("");
-  const [mode, setMode] = useState("EQUAL");
-  const [participantIds, setParticipantIds] = useState(() => members.map((m) => m.id));
+export default function ExpenseSheet({ user, members, onSend, onClose, saving, sync, original, recurring=false }) {
+  const [draft, setDraft] = useState(original ? String(original.amount_paise/100) : "");
+  const [step, setStep] = useState(recurring ? "split" : original ? "purpose" : "amount");
+  const [purpose, setPurpose] = useState(original?.description || "");
+  const [reviewedSplit,setReviewedSplit]=useState(false);
+  // Historic weighted entries only contain the resolved amounts, not input weights.
+  const [mode, setMode] = useState(original && original.splitType!=="EQUAL" ? "EXACT" : "EQUAL");
+  const [participantIds, setParticipantIds] = useState(() => original?.splitAmongIds ?? members.map((m) => m.id));
   const payerParticipates = participantIds.includes(user.id);
   // per-participant draft values keyed by user id
-  const [exactDrafts, setExactDrafts] = useState({});
+  const [exactDrafts, setExactDrafts] = useState(()=>Object.fromEntries(
+    (original?.shares_paise||[]).map(s=>[s.user_id,String(s.share_paise/100)])));
   const [weightDrafts, setWeightDrafts] = useState({});
-  const [edited, setEdited] = useState({ EXACT: false, SHARES: false });
+  const [edited, setEdited] = useState({ EXACT: !!original && mode==="EXACT", SHARES: false });
 
   const memberKey = members.map(m => m.id).join(",");
   const [initialMembers, setInitialMembers] = useState(memberKey);
   useEffect(() => {
     // Keep manual choices intact once the split review has started.
     if (memberKey === initialMembers) return;
-    if (step === "amount" && participantIds.join(",") === initialMembers) setParticipantIds(memberKey.split(",").filter(Boolean));
+    if (!original && step === "amount" && participantIds.join(",") === initialMembers) setParticipantIds(memberKey.split(",").filter(Boolean));
     setInitialMembers(memberKey);
-  }, [memberKey, initialMembers, participantIds, step]);
+  }, [memberKey, initialMembers, participantIds, step, original]);
 
   const amountPaise = toPaise(draft || "0");
   const amountValid = Number.isSafeInteger(amountPaise) && amountPaise > 0;
@@ -133,6 +136,14 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
 
   const participantList = participantIds.map((id) => members.find((m) => m.id === id)).filter(Boolean);
 
+  // Before a split is explicitly reviewed, a rename must preserve even older
+  // fractional allocations that differ from today's whole-rupee calculation.
+  const sameSplit=original && amountPaise===original.amount_paise &&
+    preview?.ok && preview.shares.length===original.shares_paise.length &&
+    preview.shares.every(s=>original.shares_paise.some(p=>p.user_id===s.user_id && p.share_paise===s.share_paise));
+  const purposeOnly=original && (!reviewedSplit || (sameSplit && (mode===original.splitType ||
+    (mode==="EXACT" && ["SHARES","PERCENT"].includes(original.splitType)))));
+  const unchanged=!recurring && purposeOnly && purpose.trim()===original.description;
   const send = () => {
     if (blocked || !purpose.trim()) return;
     const sharesForServer = mode === "EQUAL"
@@ -143,6 +154,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
           ...(mode === "SHARES" ? { weight: num(weightDrafts[s.user_id]) ?? 0 } : {}),
         }));
     onSend({
+      purposeOnly,
       amount_paise: amountPaise,
       description: purpose.trim(),
       splitType: mode,
@@ -203,12 +215,19 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
         </div>
 
         <div className="mx-auto max-w-3xl space-y-3 px-3 pb-5 pt-2">
+          {original && <div className="mx-auto flex max-w-md items-center justify-between gap-3">
+            <h2 className="font-display text-xl">{recurring ? "Review monthly bill" : "Edit expense"}</h2>
+            <button type="button" className="min-h-10 text-wine" disabled={saving} onClick={onClose}>Cancel</button>
+          </div>}
+          {original && step==="split" && !["EQUAL","EXACT"].includes(original.splitType) &&
+            <p className="text-sm italic text-faded">The original split is shown as exact amounts. Choose Shares to enter new weights.</p>}
           {step === "purpose" ? (
             <form
               className="mx-auto max-w-md space-y-4 px-1 pb-2"
               onSubmit={event => { event.preventDefault(); send(); }}
             >
               <div className="flex items-center justify-between border-b border-gold/40 pb-3">
+                {original && <button type="button" disabled={saving} className="py-1 text-wine" onClick={()=>setStep("amount")}>Edit amount</button>}
                 <button type="button" className="py-1 text-wine" onClick={() => setStep("split")}>
                   ‹ Edit split
                 </button>
@@ -221,7 +240,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
                 <input
                   id="expense-purpose"
                   required
-                  maxLength={80}
+                  maxLength={original ? 500 : 80}
                   value={purpose}
                   onChange={event => setPurpose(event.target.value)}
                   placeholder="Type an item or choose below"
@@ -241,12 +260,16 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
                   </button>
                 ))}
               </div>
+              {original && !recurring && !purposeOnly && <p className="rounded-lg border border-gold/40 bg-ivory p-3 text-sm">
+                {draftMoney(String(original.amount_paise/100))} → {draftMoney(draft)} · {participantIds.length} in split.
+                Balances will update. Past payments stay recorded and may leave a credit.
+              </p>}
               <button
                 type="submit"
-                disabled={saving || sync !== "Synced" || blocked || !purpose.trim()}
+                disabled={saving || sync !== "Synced" || blocked || !purpose.trim() || unchanged}
                 className="w-full rounded-lg bg-wine py-3.5 text-xs font-semibold uppercase tracking-[0.2em] text-ivory shadow transition active:scale-[0.99] disabled:opacity-40"
               >
-                {saving ? "Saving…" : sync !== "Synced" ? "Waiting for connection" : "Save expense"}
+                {saving ? "Saving…" : sync !== "Synced" ? "Waiting for connection" : recurring ? "Record this month" : original ? "Save changes" : "Save expense"}
               </button>
             </form>
           ) : step === "amount" ? (
@@ -467,7 +490,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
           <div className="sticky bottom-0 -mx-3 mt-1 border-t border-charcoal/10 bg-parchment/95 px-3 pb-1 pt-3 backdrop-blur-sm">
             <button
               type="button"
-              onClick={() => setStep("purpose")}
+              onClick={() => {setReviewedSplit(true);setStep("purpose");}}
               disabled={blocked}
               className="flex w-full items-center justify-center gap-2 rounded-lg py-3.5 text-xs font-semibold uppercase tracking-[0.25em] shadow transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
               style={{
@@ -475,7 +498,7 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
                 color: blocked ? "rgba(246,241,231,0.6)" : contrastInk(user.color),
               }}
             >
-              Record {draftMoney(draft)}
+              {original ? "Review" : "Record"} {draftMoney(draft)}
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
               </svg>

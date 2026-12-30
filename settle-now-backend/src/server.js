@@ -25,10 +25,10 @@ const { default: app } = await import("./app.js");
 // they are written idempotent (ADD COLUMN IF NOT EXISTS / guarded constraints),
 // so existing deployed databases upgrade in place on boot.
 async function ensureSchema() {
-    const { query, usesPrivateSchema } = await import("./db.js");
+    const { query, usesPrivateSchema, verifySchema } = await import("./db.js");
     if (usesPrivateSchema()) {
-        // Cloud DDL is applied once using db/supabase-start.sql.
-        await query("SELECT 1 FROM login_sessions,ledger_requests,push_devices,push_events,upi_claims,upi_profiles,notifications,notification_settings LIMIT 0");
+        // Private databases must already have the baseline and release migrations.
+        await verifySchema();
         return;
     }
     const schemaPath = path.join(here, "..", "db", "schema.sql");

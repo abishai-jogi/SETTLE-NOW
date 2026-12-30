@@ -5,7 +5,7 @@ import Avatar from "./Avatar.jsx";
 const REVEAL = 52;
 const clamp = n => Math.max(0, Math.min(1, n));
 
-export default function MessageBubble({ bill, person, mine, splitLabel }) {
+export default function MessageBubble({ bill, person, mine, splitLabel, onEdit, onHistory }) {
   const gesture = useRef(null);
   const suppressClick = useRef(false);
   const payment = useRef(null);
@@ -119,7 +119,7 @@ export default function MessageBubble({ bill, person, mine, splitLabel }) {
           )}
         </div>
       )}
-      <div className="min-w-0 flex-1">
+      <div ref={payment} className="min-w-0 flex-1">
         <div className={`relative flex items-center ${mine ? "justify-end" : "justify-start"}`}>
           <time
             aria-hidden="true"
@@ -130,7 +130,6 @@ export default function MessageBubble({ bill, person, mine, splitLabel }) {
           </time>
           <button
             type="button"
-            ref={payment}
             aria-pressed={open}
             aria-label={`${mine ? "You" : person.name} paid ${amount}. Payment details${open ? " · " + item + " · " + time + (splitLabel ? " · " + splitLabel : "") : ""}`}
             onPointerDown={start}
@@ -157,6 +156,14 @@ export default function MessageBubble({ bill, person, mine, splitLabel }) {
             </span>
           </button>
         </div>
+        {open && onHistory && (
+          <div className={`flex items-center gap-4 text-sm italic text-wine ${mine?"justify-end":"justify-start"}`}>
+            {onEdit && <button className="min-h-10 px-1" onClick={()=>{setOpen(false);onEdit();}}>Edit</button>}
+            <button className="min-h-10 px-1" onClick={()=>{setOpen(false);onHistory();}}>
+              {bill.revision ? "Edited · History" : "History"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -55,7 +55,9 @@ async function request(url, options = {}) {
     headers.set("X-Settle-Client","pwa");
     if (!auth) headers.set("X-Settle-User", loadSavedUser() || rememberedUser() || "");
   }
-  const response = await fetch(url, { ...options, headers, credentials:"same-origin", signal: AbortSignal.timeout(12000) });
+  const timeout=AbortSignal.timeout(12000);
+  const signal=options.signal && AbortSignal.any ? AbortSignal.any([options.signal,timeout]) : timeout;
+  const response = await fetch(url, { ...options, headers, credentials:"same-origin", signal });
   if (!auth && response.status === 401 && marker === localStorage.getItem(REMEMBERED)
       && token === sessionStorage.getItem(TOKEN)) {
     sessionStorage.removeItem(TOKEN);
@@ -90,6 +92,12 @@ export async function paymentApi(path,method="GET",body) {
   return data;
 }
 let currentClaims;
+export function schedulesFor(room,user) {
+  return currentClaims?.room===room && currentClaims.user===user ? currentClaims.schedules : undefined;
+}
+export function changeSchedule(room,body) {
+  return paymentApi("/rooms/"+encodeURIComponent(room)+"/recurring","POST",body);
+}
 export function claimsFor(room,user) {
   return currentClaims?.room===room && currentClaims.user===user ? currentClaims.items : [];
 }
@@ -112,6 +120,17 @@ export async function pushSettings(action, subscription) {
   return action === "status" ? response.json() : null;
 }
 
+export async function recoverAccount(path, fields) {
+  const response=await request(API_BASE+"/api/"+path,{
+    method:"POST", cache:"no-store", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(fields)
+  });
+  if(response.status===429) throw new Error("slow_down");
+  if(response.status===400) throw new Error("invalid");
+  if(!response.ok) throw new Error("unavailable");
+  return (await response.json()).recoveryCode;
+}
+
 export async function account(mode, name, password) {
   const response = await request(API_BASE + "/api/auth/" + mode, {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -119,13 +138,13 @@ export async function account(mode, name, password) {
   });
   if (response.status === 409 || response.status === 401) return null;
   if (!response.ok) throw new Error("Sign-in unavailable");
-  const { user, expiresAt } = await response.json();
+  const { user, expiresAt, recoveryCode } = await response.json();
   if (!user?.id || !Number.isFinite(expiresAt)) throw new Error("Invalid account response");
   upsertMembers([user]);
   sessionStorage.removeItem(TOKEN);
   localStorage.setItem(REMEMBERED, JSON.stringify({id:user.id,expiresAt}));
   saveUser(user.id);
-  return user;
+  return mode==="signup" ? {user,recoveryCode} : user;
 }
 
 export function logout() {
@@ -232,6 +251,7 @@ export async function appendBill(bill) {
   }
   const payload = {
     expense_id: bill.id,
+    occurrence: bill.occurrence,
     paid_by: bill.payerId,
     amount_paise,
     split_among: bill.splitAmongIds || [],
@@ -262,12 +282,29 @@ export async function appendBill(bill) {
 }
 
 // Retain the same request ID across timeouts and reloads until the server confirms the write.
-async function record(room,route,field,payload) {
+export function editBill(bill,spec) {
+  const fields={request_id:genUuid(),revision:bill.revision,description:spec.description};
+  if(!spec.purposeOnly){
+    fields.amount_paise=spec.amount_paise;
+    fields.split_type=spec.splitType;
+    fields.participant_ids=spec.splitAmongIds;
+    fields.shares=spec.shares?.map(({userId,...share})=>({user_id:userId,...share}));
+  }
+  return record(bill.ledgerId,"expenses/"+encodeURIComponent(bill.id),"request_id",fields,"PATCH");
+}
+
+export async function expenseHistory(bill) {
+  const response=await request(API_BASE+"/api/rooms/"+encodeURIComponent(bill.ledgerId)+"/expenses/"+encodeURIComponent(bill.id)+"/history");
+  if(!response.ok)throw new Error("History unavailable");
+  return response.json();
+}
+
+async function record(room,route,field,payload,method="POST") {
   const key = cachePrefix + JSON.stringify([room,route,{...payload,[field]:undefined}]);
   payload[field] = sessionStorage.getItem(key) || payload[field];
   sessionStorage.setItem(key,payload[field]);
   const res = await request(API_BASE + "/api/rooms/" + encodeURIComponent(room) + "/" + route, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
@@ -421,21 +458,45 @@ async function pushSettlementToServer(s) {
   });
 }
 
-export async function syncRoom(id, active) {
-  const response = await request(API_BASE + "/api/rooms/" + encodeURIComponent(id) + "/snapshot");
-  if (!response.ok) return false;
+// Bills and settlements share storage across rooms. Ignore writes that just
+// reorder unrelated rooms, so two tabs cannot keep refreshing each other.
+export function roomCacheChanged(id,event) {
+  if(event.storageArea!==localStorage)return false;
+  if(event.key===balancesCacheKey(id))return true;
+  if(![BILLS_KEY,SETTLEMENTS_KEY,LEDGERS_KEY].includes(event.key))return false;
+  const field=event.key===LEDGERS_KEY?"id":"ledgerId";
+  const relevant=value=>JSON.stringify(JSON.parse(value || "[]").filter(item=>item?.[field]===id));
+  try { return relevant(event.oldValue)!==relevant(event.newValue); }
+  catch { return true; }
+}
+
+export async function syncRoom(id, version, signal) {
+  const user=loadSavedUser();
+  const response = await request(API_BASE + "/api/rooms/" + encodeURIComponent(id) + "/snapshot", {
+    headers:version ? {"X-Ledger-Version":version} : {}, signal
+  });
+  if(signal.aborted || user!==loadSavedUser())return null;
+  if(response.status===403 || response.status===404){
+    const {error}=await response.json();
+    if(signal.aborted || user!==loadSavedUser() || !["membership_required","room_not_found"].includes(error))return null;
+    purgeLedgerEverywhere(id);
+    currentClaims=null;
+    return {removed:true};
+  }
+  if(response.status===204 && version)return {version,changed:false};
+  if (!response.ok) return null;
   const data = await response.json();
   const { bills, settlements, balances } = data;
-  if (!active() || !Array.isArray(bills) || !Array.isArray(settlements) ||
-      !balances?.nets || !applyRoom(id, data)) return false;
-  currentClaims={room:id,user:loadSavedUser(),items:data.claims || []};
+  if (signal.aborted || user!==loadSavedUser() || !Array.isArray(bills) || !Array.isArray(settlements) ||
+      !balances?.nets || !applyRoom(id, data)) return null;
+  currentClaims={room:id,user:loadSavedUser(),items:data.claims || [],schedules:data.schedules};
   const payments = settlements.map(item => ({...item, ledgerId:id}));
   const otherBills = loadAllBillsLocal().filter(item => item.ledgerId !== id);
   const otherPayments = loadAllSettlements().filter(item => item.ledgerId !== id);
   saveBills([...otherBills, ...bills]);
   localStorage.setItem(SETTLEMENTS_KEY, JSON.stringify([...otherPayments, ...payments]));
   mergeBalancesFromServer(id, balances);
-  return true;
+  return {version:response.headers.get("X-Ledger-Version"),changed:true};
 }
 
 // ── Ledgers ────────────────────────────────────────────────────────────

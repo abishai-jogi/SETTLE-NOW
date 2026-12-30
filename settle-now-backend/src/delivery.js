@@ -36,13 +36,17 @@ const fanOut = `
       ELSE t.local_time>=p.quiet_end AND t.local_time<p.quiet_start END)
   ON CONFLICT DO NOTHING`;
 
-export async function enqueue(client, room, entry, kind, recipients) {
-  await client.query(`WITH added AS (
+// Publish each committed ledger change, even when there are no push recipients.
+// The room lock makes the timestamp strictly increasing across concurrent writers.
+export async function recordRoomChange(client, room, entry, kind, recipients, eventKey=kind+":"+entry) {
+  await client.query(`WITH changed AS (
+    UPDATE rooms SET updated_at=greatest(updated_at+1,$6::bigint) WHERE id=$2
+  ), added AS (
     INSERT INTO notifications(user_id,event_key,room_id,entry_id,kind)
     SELECT user_id,$1,$2,$3,$4 FROM room_members
     WHERE room_id=$2 AND user_id=ANY($5::uuid[]) AND NOT is_deleted
     ON CONFLICT DO NOTHING RETURNING *
-  ) ${fanOut}`,[kind+":"+entry,room,entry,kind,recipients]);
+  ) ${fanOut}`,[eventKey,room,entry,kind,recipients,Date.now()]);
 }
 
 // Only pairs with no activity for 24 hours qualify. One reminder per debtor and room per UTC day.

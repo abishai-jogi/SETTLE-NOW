@@ -1,11 +1,15 @@
 import { Router } from "express";
 import { randomBytes, randomUUID, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { getPool, schemaName } from "../db.js";
+import { getPool, schemaName, withTransaction } from "../db.js";
 
 const router = Router();
 const schema = schemaName();
-const derive = promisify(scrypt);
+const deriveKey = promisify(scrypt);
+const derive = (password,salt) => deriveKey(password,salt,64,{N:131072,r:8,p:1,maxmem:192*1024**2});
+const loginName = name => name.trim().normalize("NFKC").toLowerCase();
+const validPassword = password => typeof password==="string" && password.length>=8 && password.length<=256;
+const newCode = () => randomBytes(16).toString("hex").toUpperCase().match(/.{4}/g).join("-");
 const digest = value => createHash("sha256").update(value).digest("hex");
 const route = fn => (req, res, next) => fn(req, res, next).catch(next);
 // Browser sessions use a host-only cookie. Existing bearer clients keep their original contract.
@@ -27,16 +31,17 @@ function throttle(req, res, next) {
 router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) => {
   const { name, password } = req.body ?? {};
   if (typeof name !== "string" || !name.trim() || name.length > 60 ||
-      typeof password !== "string" || password.length < 8 || password.length > 256) {
+      !validPassword(password)) {
     return res.status(400).json({ error: "invalid_credentials" });
   }
-  const login = name.trim().normalize("NFKC").toLowerCase();
+  const login = loginName(name);
   const signup = req.path.toLowerCase().replace(/\/$/, "") === "/auth/signup";
   const existing = signup ? null : (await getPool().query(
     `SELECT id, name, color, salt, password_hash FROM ${schema}.users WHERE login_name=$1 AND NOT is_deleted`, [login]
   )).rows[0];
   const salt = existing?.salt || randomBytes(16).toString("hex");
-  const key = await derive(password, salt, 64, { N: 131072, r: 8, p: 1, maxmem: 192 * 1024 ** 2 });
+  const key = await derive(password, salt);
+  const recoveryCode = signup && browser(req) ? newCode() : undefined;
   const token = randomBytes(32).toString("hex");
   const days = browser(req) ? 30 : 7;
   let user;
@@ -46,13 +51,13 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
     // The account and first session either both commit or neither does.
     const created = await getPool().query(
       `WITH account AS (
-         INSERT INTO ${schema}.users(id,login_name,name,color,salt,password_hash,created_at,updated_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(login_name) DO NOTHING RETURNING id,name,color
+         INSERT INTO ${schema}.users(id,login_name,name,color,salt,password_hash,created_at,updated_at,recovery_digest)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$7,$10) ON CONFLICT(login_name) DO NOTHING RETURNING id,name,color
        ), session AS (
          INSERT INTO ${schema}.login_sessions SELECT $8,id,now()+$9::int*interval '1 day' FROM account
        )
        SELECT * FROM account`,
-      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now(), digest(token), days]
+      [randomUUID(), login, name.trim(), color, salt, key.toString("hex"), Date.now(), digest(token), days, recoveryCode ? digest(recoveryCode) : null]
     );
     user = created.rows[0];
     if (!user) return res.status(409).json({ error: "name_taken" });
@@ -61,18 +66,56 @@ router.post(["/auth/signup", "/auth/login"], throttle, route(async (req, res) =>
       return res.status(401).json({ error: "incorrect" });
     }
     user = { id: existing.id, name: existing.name, color: existing.color };
-    await getPool().query(
-      `WITH expired AS (DELETE FROM ${schema}.login_sessions WHERE expires_at <= now())
-       INSERT INTO ${schema}.login_sessions VALUES ($1,$2,now()+$3::int*interval '1 day')`,
-      [digest(token), user.id, days]
+    // Serialize session creation with password resets, including in-flight logins.
+    const session = await getPool().query(
+      `WITH expired AS (DELETE FROM ${schema}.login_sessions WHERE expires_at <= now()),
+       current_account AS (
+         SELECT id FROM ${schema}.users WHERE id=$2 AND password_hash=$4 AND NOT is_deleted FOR UPDATE
+       )
+       INSERT INTO ${schema}.login_sessions
+       SELECT $1,id,now()+$3::int*interval '1 day' FROM current_account`,
+      [digest(token), user.id, days, existing.password_hash]
     );
+    if (!session.rowCount) return res.status(401).json({error:"incorrect"});
   }
   if (browser(req)) {
     const maxAge = days * 86400000;
     res.cookie(cookieName, token, {...sessionOptions,maxAge});
-    return res.json({user,expiresAt:Date.now()+maxAge});
+    return res.json({user,expiresAt:Date.now()+maxAge,recoveryCode});
   }
   res.json({ user, token });
+}));
+
+router.post("/auth/reset", throttle, route(async (req,res)=>{
+  const {name,code,password}=req.body??{};
+  const invalid=()=>res.status(400).json({error:"invalid_recovery"});
+  if(typeof name!=="string" || !name.trim() || name.length>60 ||
+     typeof code!=="string" || code.length>80 || !validPassword(password)) return invalid();
+  const compact=code.replace(/[\s-]/g,"").toUpperCase();
+  if(!/^[A-F0-9]{32}$/.test(compact)) return invalid();
+  const proof=digest(compact.match(/.{4}/g).join("-"));
+  const login=loginName(name);
+  // Reject unknown name/code pairs together before spending resources on scrypt.
+  const account=await getPool().query(
+    `SELECT id FROM ${schema}.users WHERE login_name=$1 AND recovery_digest=$2 AND NOT is_deleted`,
+    [login,proof]);
+  if(!account.rowCount) return invalid();
+  const id=account.rows[0].id;
+  const salt=randomBytes(16).toString("hex");
+  const key=await derive(password,salt);
+  const recoveryCode=newCode();
+  const changed=await withTransaction(async client=>{
+    // Recheck under the update lock. Only one concurrent redemption can win.
+    const updated=await client.query(
+      `UPDATE users SET salt=$3,password_hash=$4,recovery_digest=$5,updated_at=$6
+       WHERE id=$1 AND recovery_digest=$2 AND NOT is_deleted`,
+      [id,proof,salt,key.toString("hex"),digest(recoveryCode),Date.now()]);
+    if(!updated.rowCount) return false;
+    await client.query("DELETE FROM login_sessions WHERE user_id=$1",[id]);
+    return true;
+  });
+  if(!changed) return invalid();
+  res.json({recoveryCode});
 }));
 
 router.use(route(async (req, res, next) => {
@@ -92,6 +135,22 @@ router.use(route(async (req, res, next) => {
 }));
 
 router.get("/auth/session", (req,res) => res.json({user:req.user}));
+
+router.post("/me/recovery-code",throttle,route(async (req,res)=>{
+  const {password}=req.body??{};
+  const invalid=()=>res.status(400).json({error:"incorrect_password"});
+  if(!validPassword(password)) return invalid();
+  const {rows:[account]}=await getPool().query(
+    `SELECT salt,password_hash FROM ${schema}.users WHERE id=$1 AND NOT is_deleted`,[req.user.id]);
+  if(!account || !timingSafeEqual(Buffer.from(account.password_hash,"hex"),await derive(password,account.salt))) return invalid();
+  const recoveryCode=newCode();
+  const result=await getPool().query(
+    `UPDATE ${schema}.users SET recovery_digest=$1 WHERE id=$2 AND password_hash=$3 AND NOT is_deleted
+     AND EXISTS (SELECT 1 FROM ${schema}.login_sessions WHERE digest=$4 AND user_id=$2 AND expires_at>now())`,
+    [digest(recoveryCode),req.user.id,account.password_hash,req.sessionDigest]);
+  if(!result.rowCount) return invalid();
+  res.json({recoveryCode});
+}));
 
 router.post("/auth/logout", route(async (req, res) => {
   await getPool().query(`DELETE FROM ${schema}.login_sessions WHERE digest=$1`, [req.sessionDigest]);
@@ -117,8 +176,20 @@ router.use("/rooms/:id", route(async (req, res, next) => {
   if (["create","join"].includes(id)) return next();
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))
     return res.status(404).json({ error: "invalid_room" });
-  const members = (await getPool().query(`SELECT user_id FROM ${schema}.room_members WHERE room_id=$1 AND NOT is_deleted`, [id])).rows.map(m => m.user_id);
   const denied = () => res.status(403).json({ error: "membership_required" });
+  if (req.method === "GET" && req.path === "/snapshot") {
+    // Never answer a conditional request before checking current membership.
+    const {rows:[room]}=await getPool().query(
+      `SELECT r.updated_at, (now() AT TIME ZONE 'Asia/Kolkata')::date::text AS today
+       FROM ${schema}.rooms r JOIN ${schema}.room_members m ON m.room_id=r.id
+       WHERE r.id=$1 AND m.user_id=$2 AND NOT m.is_deleted AND NOT r.is_deleted`,[id,req.user.id]);
+    if (!room) return denied();
+    const version=`2:${id}:${req.user.id}:${room.updated_at}:${room.today}`;
+    res.set("X-Ledger-Version",version);
+    if (req.get("X-Ledger-Version")===version) return res.status(204).end();
+    return next();
+  }
+  const members = (await getPool().query(`SELECT user_id FROM ${schema}.room_members WHERE room_id=$1 AND NOT is_deleted`, [id])).rows.map(m => m.user_id);
   if (!members.includes(req.user.id)) return denied();
   const data = req.body ?? {};
   if (req.method === "POST" && req.path.toLowerCase().startsWith("/expenses")) {

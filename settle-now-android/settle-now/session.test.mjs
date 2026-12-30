@@ -30,19 +30,26 @@ async function launch(){
   await page.goto(url);
   return page;
 }
-async function submit(page,mode){
+async function submit(page,mode,secret=password){
   await page.fill("#auth-name",name);
-  await page.fill("#auth-password",password);
+  await page.fill("#auth-password",secret);
   const reply=page.waitForResponse(r=>r.url().endsWith("/auth/"+mode));
   await page.click("form button[type=submit]");
   const data=await (await reply).json();
   assert.ok(data.user?.id && !data.token);
-  if(mode==="signup") await page.getByText("Continue",{exact:true}).click();
+  if(mode==="signup"){
+    const code=await page.locator("code").innerText();
+    assert.ok(code===data.recoveryCode && code.length===39);
+    assert.ok(!await page.evaluate(value=>JSON.stringify([sessionStorage,localStorage]).includes(value),code));
+    await page.getByText("Continue",{exact:true}).click();
+  }
   await page.getByText("Your Ledgers",{exact:true}).waitFor();
   return data.user.id;
 }
 try {
   let page=await launch();
+  assert.equal(await page.locator("h1.app-wordmark").innerText(),"Settle Now");
+  assert.equal(await page.locator("#root img").count(),0);
   await page.getByText("Create account",{exact:true}).first().click();
   const user=await submit(page,"signup");
   const cookie=(await context.cookies()).find(c=>c.name==="__Host-settle");
@@ -74,6 +81,31 @@ try {
   page=await launch();
   await page.locator("#auth-name").waitFor();
   console.log("Signup and login survive full restart. Cookie isolation, sign-out, reconnect and expiry passed.");
+  await submit(page,"login");
+  await page.getByRole("button",{name:"Profile settings"}).click();
+  await page.getByText("Account recovery",{exact:true}).click();
+  await page.getByLabel("Current password").fill(password);
+  await page.getByText("Generate recovery code",{exact:true}).click();
+  const proof=await page.locator("dialog[open] code").innerText();
+  assert.ok(!await page.evaluate(value=>JSON.stringify([sessionStorage,localStorage]).includes(value),proof));
+  await page.getByRole("button",{name:"Close profile"}).click();
+  await page.getByText("Sign out",{exact:true}).click();
+  await page.getByText("Forgot password?").click();
+  const replacement=randomUUID();
+  await page.getByLabel("Account name").fill(name);
+  await page.getByLabel("Recovery code",{exact:true}).fill(proof);
+  await page.getByLabel("New password",{exact:true}).fill(replacement);
+  await page.getByLabel("Confirm new password").fill(password);
+  const reset=page.getByRole("button",{name:"Reset password"});
+  await reset.click();
+  await page.getByText("The passwords don’t match.").waitFor();
+  await page.getByLabel("Confirm new password").fill(replacement);
+  await reset.click();
+  await page.getByText("Password changed").waitFor();
+  assert.ok(await page.locator("code").innerText()!==proof);
+  await page.getByText("Back to sign in").click();
+  assert.equal(await submit(page,"login",replacement),user);
+  console.log("Profile enrollment, reset validation, replacement code and same-account login passed.");
 } finally {
   await context?.close();
   server.close();

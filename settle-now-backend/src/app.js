@@ -1,6 +1,6 @@
 import push, {cron} from "./routes/push.js";
 import express from "express";
-import { query } from "./db.js";
+import { verifySchema } from "./db.js";
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
@@ -13,7 +13,7 @@ app.use((_req, res, next) => {
 
 app.get(["/health", "/api/health"], async (_req, res) => {
     try {
-        await query("SELECT 1 FROM login_sessions,ledger_requests,push_devices,push_events,upi_claims,upi_profiles,notifications,notification_settings LIMIT 0");
+        await verifySchema();
         res.json({ ok: true, service: "settle-now", time_ms: Date.now() });
     } catch {
         res.status(503).json({ ok: false, service: "settle-now" });

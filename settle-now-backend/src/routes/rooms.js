@@ -1,6 +1,8 @@
 import {outstandingPaise,hasClaim} from "../lib/outstanding.js";
 import {openClaims} from "./upi.js";
-import { replay, enqueue, afterCommit } from "../delivery.js";
+import expenseEdits from "./expenseEdits.js";
+import recurring, {advance, schedules} from "./recurring.js";
+import { replay, recordRoomChange, afterCommit } from "../delivery.js";
 import { Router } from "express";
 import { query, withTransaction, getPool, schemaName } from "../db.js";
 import { allocate } from "../lib/splitEngine.js";
@@ -9,6 +11,8 @@ import crypto from "node:crypto";
 
 
 const router = Router();
+router.use(expenseEdits);
+router.use(recurring);
 
 function isUUID(str) {
     return typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
@@ -79,7 +83,7 @@ router.post("/rooms/join", async (req, res) => {
             if (!members.rows.some(row => row.user_id === dbUserId)) {
                 if (members.rowCount >= 10) return "full";
                 await client.query("INSERT INTO room_members(room_id,user_id,joined_at) VALUES ($1,$2,$3) ON CONFLICT(room_id,user_id) DO UPDATE SET is_deleted=false", [id,dbUserId,Date.now()]);
-                await enqueue(client,id,dbUserId,"joined",members.rows.map(m=>m.user_id));
+                await recordRoomChange(client,id,dbUserId,"joined",members.rows.map(m=>m.user_id));
                 result.joined=true;
             }
             return result;
@@ -171,7 +175,7 @@ router.get("/rooms/lookup/:code", async (req, res) => {
 // per-user shares so clients never re-derive them.
 async function expenses(id, query) {
     const expenses = await query(
-      `SELECT e.id, e.room_id, e.paid_by, e.amount_cents, e.description,
+      `SELECT e.id, e.room_id, e.paid_by, e.amount_cents, e.description, e.revision,
               e.split_type, e.payer_participates, e.created_at, e.updated_at,
               u.name AS payer_name, u.color AS payer_color
        FROM expenses e
@@ -197,6 +201,7 @@ async function expenses(id, query) {
       const parts = byExpense.get(exp.id) || [];
       return {
         id: exp.id,
+        revision: exp.revision,
         ledgerId: exp.room_id,
         payerId: exp.paid_by,
         payerName: exp.payer_name,
@@ -304,7 +309,11 @@ router.post("/rooms/:id/expenses", async (req, res) => {
     await withTransaction(async (client) => {
       const lock = await client.query("SELECT id FROM rooms WHERE id=$1 AND NOT is_deleted FOR UPDATE", [id]);
       if (!lock.rowCount) throw Object.assign(new Error(), {code:"closed"});
-      if (await replay(client, dbExpenseId, ["expense",id,paid_by,amountPaise,type,description || "",allocation.shares])) return;
+      const fields = ["expense",id,paid_by,amountPaise,type,description || "",allocation.shares];
+      const occurrence = req.body.occurrence;
+      if (occurrence !== undefined) fields.push(occurrence?.id, occurrence?.date);
+      if (await replay(client, dbExpenseId, fields)) return;
+      if (occurrence !== undefined) await advance(client,id,req.user.id,occurrence);
       const now = Date.now();
       await client.query(
         `INSERT INTO expenses (id, room_id, paid_by, amount_cents, description, split_type, payer_participates, created_at, updated_at, is_deleted)
@@ -319,7 +328,7 @@ router.post("/rooms/:id/expenses", async (req, res) => {
           [dbExpenseId, s.user_id, s.share_paise, now]
         );
       }
-      await enqueue(client,id,dbExpenseId,"expense",allocation.shares
+      await recordRoomChange(client,id,dbExpenseId,"expense",allocation.shares
         .filter(s => s.share_paise > 0 && s.user_id !== paid_by).map(s => s.user_id));
     });
     afterCommit();
@@ -328,6 +337,7 @@ router.post("/rooms/:id/expenses", async (req, res) => {
     if (deprecated) res.setHeader("Sunset", "Sat, 31 Oct 2026 00:00:00 GMT");
     res.json({ ok: true, expense_id: dbExpenseId, client_id: expense_id, split_type: type, shares: allocation.shares });
   } catch (err) {
+    if (err.code==="schedule_changed") return res.status(409).json({error:err.code});
     if (["closed","duplicate","23505","balance_changed"].includes(err.code))
       return res.status(409).json({error:err.code==="balance_changed" ? err.code : "entry_conflict"});
     console.error("[ledger]",err.code);
@@ -650,7 +660,7 @@ router.post("/rooms/:id/settlements", async (req, res) => {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,FALSE)`,
         [dbId, id, from_user, to_user, amountPaise, st, me, note || "", st === "COMPLETED" ? now : null, created_by, now]
       );
-      await enqueue(client,id,dbId,st === "PENDING" ? "payment" : remaining ? "partial" : "cleared",
+      await recordRoomChange(client,id,dbId,st === "PENDING" ? "payment" : remaining ? "partial" : "cleared",
         st === "PENDING" ? [to_user] : [from_user,to_user]);
       return true;
     });
@@ -687,8 +697,8 @@ async function transition(req,res,next) {
       await client.query("UPDATE settlements SET status=$2, updated_at=$3, settled_at=CASE WHEN $2='COMPLETED' THEN $3 ELSE settled_at END WHERE id=$1",[sid,status,Date.now()]);
       if (status==="COMPLETED") {
         const due=await outstandingPaise(client,id,row.from_user,row.to_user);
-        await enqueue(client,id,sid,due>0?"partial":"cleared",[row.from_user,row.to_user]);
-      } else await enqueue(client,id,sid,"voided",[row.to_user]);
+        await recordRoomChange(client,id,sid,due>0?"partial":"cleared",[row.from_user,row.to_user]);
+      } else await recordRoomChange(client,id,sid,"voided",[row.to_user]);
       return 200;
     });
     if (code!==200) return res.status(code).json({error:"transition_denied"});
@@ -702,7 +712,7 @@ router.delete("/rooms/:id/settlements/:sid",transition);
 async function snapshot(id, run, user) {
   const room = await details(id, run);
   if (!room) return null;
-  return { ...room, claims:await openClaims(run,id,user), ...await expenses(id, run), ...await payments(id, run), balances: await balances(id, run) };
+  return { ...room, schedules:await schedules(run,id,user), claims:await openClaims(run,id,user), ...await expenses(id, run), ...await payments(id, run), balances: await balances(id, run) };
 }
 function readRoom(load) {
   return async ({params: {id},user}, res, next) => {

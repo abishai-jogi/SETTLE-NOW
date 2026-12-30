@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { query, withTransaction } from "../db.js";
-import { afterCommit, enqueue, replay } from "../delivery.js";
+import { afterCommit, recordRoomChange, replay } from "../delivery.js";
 import { outstandingPaise, hasClaim } from "../lib/outstanding.js";
 
 const router = Router();
@@ -76,7 +76,7 @@ router.post("/rooms/:id/claims",endpoint(async ({user,params:{id},body})=>{
       [recipient,revision])).rowCount) fail(409,"profile_changed");
     await client.query(`INSERT INTO upi_claims(id,room_id,payer,recipient,amount_paise,created_at)
       VALUES($1,$2,$3,$4,$5,$6)`,[reference,id,payer,recipient,amountPaise,Date.now()]);
-    await enqueue(client,id,reference,"claimed",[recipient]);
+    await recordRoomChange(client,id,reference,"claimed",[recipient]);
     return {state:"WAITING"};
   });
   afterCommit();
@@ -104,9 +104,9 @@ router.patch("/rooms/:id/claims/:reference",endpoint(async ({params:{id,referenc
       await client.query(`INSERT INTO settlements
         (id,room_id,from_user,to_user,amount_cents,status,method,settled_at,created_by,created_at,updated_at,is_deleted)
         VALUES($1,$2,$3,$4,$5,'COMPLETED','UPI',$6,$3,$6,$6,false)`,[reference,id,payer,recipient,amount,now]);
-      await enqueue(client,id,reference,left?"partial":"cleared",[payer,recipient]);
+      await recordRoomChange(client,id,reference,left?"partial":"cleared",[payer,recipient]);
     } else {
-      await enqueue(client,id,reference,state.toLowerCase(),[state==="DECLINED" ? payer : recipient]);
+      await recordRoomChange(client,id,reference,state.toLowerCase(),[state==="DECLINED" ? payer : recipient]);
     }
     // A resolved request must no longer invite a second confirmation.
     await client.query(`WITH seen AS (

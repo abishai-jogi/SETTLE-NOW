@@ -1,13 +1,13 @@
 import { useState } from "react";
 import Avatar from "./Avatar.jsx";
 import Footer from "./Footer.jsx";
+import {CodeCard, ResetPassword} from "./Recovery.jsx";
 import { tint } from "../lib/format.js";
 
 function Wordmark() {
   return (
     <div className="text-center">
-        <img src="/icon-192.png" alt="" width="56" height="56" className="mx-auto rounded-2xl shadow-sm" />
-      <h1 className="mt-4 app-wordmark">Settle Now</h1>
+      <h1 className="app-wordmark">Settle Now</h1>
       <div className="gold-hairline mx-auto my-6 w-44" />
       <p className="text-lg italic text-faded">A quiet ledger for whoever shares the house.</p>
     </div>
@@ -23,6 +23,7 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [welcome, setWelcome] = useState(null);
+  const [recoveryCode, setRecoveryCode] = useState("");
   const [showAccounts, setShowAccounts] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null); // member to delete
 
@@ -49,13 +50,14 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
     setBusy(true);
     try {
       if (mode === "signup") {
-        const member = await onCreate(n, password);
-        if (!member) {
+        const created = await onCreate(n, password);
+        if (!created) {
           setError("That name is already taken.");
           return;
         }
         setPassword("");
-        setWelcome(member);
+        setRecoveryCode(created.recoveryCode);
+        setWelcome(created.user);
       } else {
         const member = await onAuthenticate(n, password, device);
         if (!member) {
@@ -91,7 +93,9 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
       <Wordmark />
 
       <div className="pop-in mt-4 w-full max-w-sm rounded-xl border border-gold/40 bg-ivory/70 p-7 shadow-xl sm:p-9">
-        {welcome ? (
+        {mode==="reset" ? (
+          <ResetPassword initialName={name} onBack={value=>{setName(value);switchMode("login");}} />
+        ) : welcome ? (
           <div className="text-center">
             <p className="text-[10px] uppercase tracking-[0.35em] text-gold">
               Welcome aboard
@@ -108,6 +112,7 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
                 />
               </div>
             </div>
+            {recoveryCode && <CodeCard code={recoveryCode}/>}
             <button
               type="button"
               onClick={() => onSelect(welcome.id)}
@@ -125,6 +130,7 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
               ].map(([m, label]) => (
                 <button
                   key={m}
+                  disabled={busy}
                   type="button"
                   onClick={() => switchMode(m)}
                   className={`border-b pb-2 text-xs uppercase tracking-[0.25em] transition ${mode === m ? "border-gold text-charcoal" : "border-transparent text-faded hover:text-charcoal"}`}
@@ -181,6 +187,10 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
                 {busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
               </button>
             </form>
+            {mode==="login" && !device && (
+              <button type="button" disabled={busy} className="mt-2 min-h-11 w-full italic text-wine underline underline-offset-4"
+                onClick={()=>{setPassword("");switchMode("reset");}}>Forgot password?</button>
+            )}
 
             <p className="mt-6 text-center text-[11px] italic leading-relaxed text-faded">
               Shared accounts work across devices. Previous device-only accounts stay on this browser.
@@ -190,7 +200,7 @@ export default function AuthScreen({ members, onSelect, onCreate, onAuthenticate
       </div>
 
       {/* ── Account dots → opens popup ─────────────────────────── */}
-      {members.length > 0 && (
+      {mode!=="reset" && !welcome && members.length > 0 && (
         <button
           type="button"
           onClick={() => setShowAccounts(true)}

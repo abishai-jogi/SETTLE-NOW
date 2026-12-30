@@ -12,38 +12,40 @@ for(const icon of manifest.icons){
   const image=read(icon.src.slice(1));
   assert.equal(image.readUInt32BE(16)+"x"+image.readUInt32BE(20),icon.sizes);
 }
-const events={},shown=[],links=[];
+const events={},shown=[],links=[],updates=[];
 const origin="https://example.test";
 vm.runInNewContext(read("sw.js").toString(),{
   URL,URLSearchParams,location:{origin},self:{
     addEventListener:(event,fn)=>{events[event]=fn;},
     registration:{showNotification:async(title,options)=>shown.push({title,...options})},
-    clients:{matchAll:async()=>[],openWindow:async url=>links.push(url)}
+    clients:{matchAll:async()=>[{postMessage:data=>updates.push(data)}],openWindow:async url=>links.push(url)}
   }
 });
 const room=randomUUID(),entry=randomUUID();
 let pending;
 const waitUntil=promise=>{pending=promise;};
-for(const kind of ["expense","claimed","payment","partial","cleared","reminder","joined","cancelled","declined","voided"]){
+for(const kind of ["expense","edited","claimed","payment","partial","cleared","reminder","joined","cancelled","declined","voided"]){
   events.push({waitUntil,data:{json:()=>({kind,tag:kind+":"+entry,room,entry,amount:500,name:"Example",url:"https://other.test"})}});
   await pending;
   assert.equal(shown.at(-1).title,"Settle Now");
+  assert.equal(updates.at(-1).room,room);
+  assert.equal(updates.at(-1).type,"inbox-changed");
   assert.doesNotMatch(shown.at(-1).body,/Example|500|₹/);
   events.notificationclick({waitUntil,notification:{...shown.at(-1),close(){}}});
   await pending;
   assert.equal(links.at(-1),origin+"/?room="+room+"&entry="+entry);
 }
-assert.equal(shown.length,10);
+assert.equal(shown.length,11);
 events.push({waitUntil,data:{json:()=>({kind:"expense",room:"invalid",entry})}});
 await pending;
-assert.equal(shown.length,10);
+assert.equal(shown.length,11);
 events.push({waitUntil,data:{json:()=>({kind:"test"})}});
 await pending;
 assert.match(shown.at(-1).body,/Test alert/);
 for(const path of ["/api/rooms","/api/health","/api/push/status"]) {
   events.fetch({request:new Request(origin+path),respondWith(){assert.fail("API cached");}});
 }
-console.log("Manifest, icon sizes, API bypass, ten synthetic push types and click targets passed");
+console.log("Manifest, icon sizes, API bypass, eleven synthetic push types and click targets passed");
 
 const uri=paymentLinks({name:"A & B / घर",vpa:"fake.test@demo"},1234,randomUUID());
 assert.ok(uri.upi.includes("A%20%26%20B%20%2F%20"));

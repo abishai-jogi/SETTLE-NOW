@@ -12,6 +12,7 @@ import {
   joinLedger,
   getLedgerMembers,
   syncRoom,
+  roomCacheChanged,
   deleteLedger,
   account, logout, signedIn, rememberedUser, restoreAccount, watchAccountChange,
   reconcileLedgersWithServer,
@@ -88,17 +89,72 @@ export default function App() {
     if (!selectedLedgerId) return;
     const ledger = loadLedgers().find(item => item.id === selectedLedgerId);
     if (!signedIn() || ledger?.offlineOnly) { setSync("Device only"); return; }
-    let alive = true;
-    let timer;
-    async function poll() {
-      const ok = await syncRoom(selectedLedgerId, () => alive).catch(() => false);
-      if (!alive) return;
-      setSync(ok ? "Synced" : "Offline · showing saved data");
-      if (ok) setMembers(loadMembers());
-      timer = setTimeout(poll, 3000);
+    // Reopening always starts with a full snapshot, including private claims.
+    let version, timer, pending;
+    let failures=0;
+    let queued=false;
+    function pause() {
+      clearTimeout(timer);
+      queued=false;
+      pending?.abort();
+      pending=null;
     }
-    poll();
-    return () => { alive = false; clearTimeout(timer); };
+    async function poll() {
+      clearTimeout(timer);
+      if (document.hidden || !navigator.onLine) return;
+      if (pending) { queued=true; return; }
+      const task=new AbortController();
+      pending=task;
+      const result=await syncRoom(selectedLedgerId,version,task.signal).catch(()=>null);
+      if (task.signal.aborted) return;
+      pending=null;
+      if (result?.removed) {
+        setSelectedLedgerId(null);
+        return;
+      }
+      if (result) {
+        failures=0;
+        version=result.version;
+        if (result.changed) setMembers(loadMembers());
+        setSync("Synced");
+      } else {
+        failures++;
+        version=null;
+        setSync("Offline · showing saved data");
+      }
+      const delay=Math.min(30000,3000 * 2 ** Math.min(failures,4));
+      timer=setTimeout(poll,queued ? 0 : delay);
+      queued=false;
+    }
+    function resume(){
+      if(document.hidden || !navigator.onLine) {
+        pause();
+        if(!navigator.onLine)setSync("Offline · showing saved data");
+      } else poll();
+    }
+    function onMessage(event){
+      if(event.data?.type==="inbox-changed" && event.data.room===selectedLedgerId)poll();
+    }
+    function onCacheChange(event){
+      if(!roomCacheChanged(selectedLedgerId,event))return;
+      pause();
+      version=null;
+      if(!document.hidden && navigator.onLine)timer=setTimeout(poll,100);
+    }
+    window.addEventListener("storage",onCacheChange);
+    document.addEventListener("visibilitychange",resume);
+    window.addEventListener("online",resume);
+    window.addEventListener("offline",resume);
+    navigator.serviceWorker?.addEventListener("message",onMessage);
+    resume();
+    return () => {
+      pause();
+      window.removeEventListener("storage",onCacheChange);
+      document.removeEventListener("visibilitychange",resume);
+      window.removeEventListener("online",resume);
+      window.removeEventListener("offline",resume);
+      navigator.serviceWorker?.removeEventListener("message",onMessage);
+    };
   }, [selectedLedgerId, revision]);
 
   // Previous device-only logins remain available as read-only archives.
@@ -234,6 +290,9 @@ export default function App() {
   if (view === "monthlyTotals") {
     return (
       <MonthlyTotals
+        refresh={refreshRoom}
+        ledgerId={currentLedger.id}
+        sync={sync}
         user={me}
         members={ledgerMembers}
         bills={bills}

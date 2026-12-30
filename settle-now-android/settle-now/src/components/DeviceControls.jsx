@@ -11,6 +11,7 @@ const installed = () => Boolean(window.matchMedia("(display-mode: standalone)").
 const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1);
 const labels={
+  edited:"A shared expense was edited",
   expense:"A shared expense was recorded", claimed:"Review a payment claim",
   payment:"A payment was recorded", partial:"Partial payment recorded",
   cleared:"Balance cleared", reminder:"Outstanding balance",

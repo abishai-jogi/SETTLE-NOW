@@ -2,12 +2,14 @@ import { money } from "../lib/format.js";
 import { sumSince } from "../lib/ledger.js";
 import Avatar from "./Avatar.jsx";
 import Footer from "./Footer.jsx";
+import MonthlyExport from "./MonthlyExport.jsx";
+import RecurringBills from "./RecurringBills.jsx";
 
 /**
  * Monthly Totals page — shows each member's total paid this calendar month.
  * Reached by tapping the ledger name in the chat header.
  */
-export default function MonthlyTotals({ user, members, bills, onBack, onMonthlyHistory }) {
+export default function MonthlyTotals({ user, members, bills, ledgerId, sync, refresh, onBack, onMonthlyHistory }) {
   // Calculate each member's total paid this month (trailing 30 days)
   const totals = members.map((m) => ({
     ...m,
@@ -148,6 +150,8 @@ export default function MonthlyTotals({ user, members, bills, onBack, onMonthlyH
             );
           })}
         </div>
+        <RecurringBills ledgerId={ledgerId} user={user} members={members} bills={bills} sync={sync} refresh={refresh} />
+        <MonthlyExport ledgerId={ledgerId} members={members} bills={bills} sync={sync} />
         <Footer />
       </main>
     </div>

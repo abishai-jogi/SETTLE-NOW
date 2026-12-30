@@ -1,10 +1,11 @@
 // Run from the repository root against a disposable, local PostgreSQL fixture only.
 import {chromium,devices} from "playwright";
 import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {fileURLToPath} from "node:url";
 import app from "../../settle-now-backend/src/app.js";
-import {getPool} from "../../settle-now-backend/src/db.js";
+import {getPool,query} from "../../settle-now-backend/src/db.js";
 const db=new URL(process.env.DATABASE_URL);
 assert.equal(db.hostname,"127.0.0.1");
 assert.match(db.pathname,/_test\d*$/);
@@ -21,7 +22,8 @@ const click=(p,t)=>text(p,t).click();
 const button=(p,name)=>p.getByRole("button",{name,exact:true});
 const suffix=String(Date.now()).slice(-6);
 async function signup(name,model) {
-  const p=await browser.newPage({...devices[model],permissions:[]});
+  const context=await browser.newContext({...devices[model],permissions:[]});
+  const p=await context.newPage();
   p.on("pageerror",error=>errors.push(error.message));
   p.setDefaultTimeout(12000);
   await p.goto(url);
@@ -86,6 +88,42 @@ try {
   const room=response.url().split("/").at(-2);
   for(const p of others) await text(p,"You owe ₹100").waitFor();
   console.log("Five browser contexts agreed on the expense with alerts denied");
+  const idle=await b.waitForResponse(r=>r.url().endsWith("/snapshot") && r.status()===204);
+  assert.ok(idle.headers()["x-ledger-version"]);
+  const checks=[];
+  b.on("request",req=>{if(req.url().endsWith("/snapshot"))checks.push(req.url());});
+  // Simulate app backgrounding without disrupting the other four browsers.
+  await b.evaluate(()=>{
+    Object.defineProperty(document,"hidden",{value:true,configurable:true});
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await b.waitForTimeout(3250);
+  assert.equal(checks.length,0);
+  const resumed=b.waitForResponse(r=>r.url().endsWith("/snapshot"),{timeout:2000});
+  await b.evaluate(()=>{
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal((await resumed).status(),204);
+  const pushed=b.waitForResponse(r=>r.url().endsWith("/snapshot"),{timeout:2000});
+  await b.evaluate(room=>navigator.serviceWorker.dispatchEvent(
+    new MessageEvent("message",{data:{type:"inbox-changed",room}})),room);
+  assert.equal((await pushed).status(),204);
+  const sibling=await b.context().newPage();
+  await sibling.goto(url+"/icon-192.png");
+  const repaired=b.waitForResponse(r=>r.url().endsWith("/snapshot") && r.status()===200,{timeout:5000});
+  await sibling.evaluate(()=>{
+    const key=Object.keys(localStorage).find(k=>k.endsWith(".bills.v3"));
+    localStorage.setItem(key,"[]");
+  });
+  await sibling.close();
+  await b.bringToFront();
+  await repaired;
+  await text(b,"You owe ₹100").waitFor();
+  assert.ok(await b.evaluate(id=>JSON.parse(localStorage.getItem(
+    Object.keys(localStorage).find(k=>k.endsWith(".bills.v3")))).some(item=>item.id===id),id));
+  console.log("A sibling tab changed cached bills and the open room recovered its expense");
+  console.log("Unchanged ledger returned 204, hidden room made no requests, resume and push refreshed immediately");
   // Replace the browser push API and the push provider. No external subscription or send.
   const simulation=others[3];
   await simulation.addInitScript(()=>{
@@ -155,7 +193,9 @@ try {
     for(const p of [b,others[1]]){
       await p.evaluate(()=>{
         document.addEventListener("click",event=>{
-          if(event.target.closest("a")) event.preventDefault();
+          const link=event.target.closest("a");
+          if(link && !(link.href.startsWith("blob:"+location.origin+"/") &&
+            /^SettleNow-\d{4}-\d{2}\.csv$/.test(link.download))) event.preventDefault();
         },true);
         Object.defineProperty(navigator,"clipboard",{value:{writeText:async value=>{window.copied=value;}}});
       });
@@ -217,10 +257,113 @@ try {
   await b.locator(".entry-focus").waitFor();
   assert.equal(await b.locator("main").getByText(/Payment recorded/).count(),2);
   for(const p of others.slice(1)) await text(p,"You owe ₹100").waitFor();
+  const bubble=p=>p.locator("#entry-"+id+" button[aria-pressed]");
+  await bubble(a).click();
+  await button(a,"Edit").click();
+  assert.equal(await a.locator("#expense-purpose").inputValue(),"Milk");
+  assert.ok(await button(a,"Save changes").isDisabled());
+  await click(a,"Edit amount");
+  for(let i=0;i<3;i++)await button(a,"Backspace").click();
+  for(const n of "600")await button(a,n).click();
+  await click(a,"Split this");
+  await click(a,"Review ₹600");
+  await click(a,"Curd");
+  await click(a,"Save changes");
+  await text(b,"You owe ₹20").waitFor();
+  await text(others[1],"You owe ₹120").waitFor();
+  assert.equal(await b.locator("main").getByText(/Payment recorded/).count(),2);
+  await bubble(b).click();
+  assert.equal(await button(b,"Edit").count(),0);
+  await click(b,"Edited · History");
+  const historyPanel=b.getByRole("dialog",{name:"Expense history"});
+  await text(historyPanel,"Original expense").waitFor();
+  for(const value of ["Curd","Milk","₹500","₹600"])await text(historyPanel,value).waitFor();
+  await historyPanel.locator("summary").first().click();
+  assert.equal(await text(historyPanel,"₹120").isVisible(),true);
+  assert.equal(await historyPanel.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  if(process.env.EDIT_PREVIEW)await b.screenshot({path:process.env.EDIT_PREVIEW,scale:"css"});
+  await button(historyPanel,"Close").click();
+  console.log("Payer-only edit, revised balances, unchanged payment history and before/after split passed");
+  for (const page of [b, others[1]]) {
+    await button(page,"Search expenses").click();
+    const panel=page.getByRole("dialog",{name:"Search expenses"});
+    await text(panel,"1 expense").waitFor();
+    const field=panel.getByLabel("Item or payer");
+    await field.fill("Milk");
+    await text(panel,"No matching expenses").waitFor();
+    await field.fill("ada curD");
+    await panel.getByLabel("Amount (₹)").fill("500");
+    await text(panel,"No matching expenses").waitFor();
+    await panel.getByLabel("Amount (₹)").fill("600");
+    const day=await page.evaluate(id=>{
+      const key=Object.keys(localStorage).find(k=>k.endsWith("bills.v3"));
+      const d=new Date(JSON.parse(localStorage.getItem(key)).find(x=>x.id===id).timestamp);
+      return [d.getFullYear(),d.getMonth()+1,d.getDate()].map(n=>String(n).padStart(2,"0")).join("-");
+    },id);
+    await panel.getByLabel("Date",{exact:true}).fill("2000-01-01");
+    await text(panel,"No matching expenses").waitFor();
+    await panel.getByLabel("Date",{exact:true}).fill(day);
+    await text(panel,"Curd").waitFor();
+    assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    if(page===b && process.env.SEARCH_PREVIEW)await page.screenshot({path:process.env.SEARCH_PREVIEW,scale:"css"});
+    await button(panel,"Clear all").click();
+    assert.equal(await field.inputValue(),"");
+    await click(panel,"Curd");
+    await panel.waitFor({state:"hidden"});
+    await page.locator("#entry-"+id+".entry-focus").waitFor();
+  }
+  console.log("Expense filters, latest revision, clear and chat jump passed on both mobile layouts");
+  for (const page of [b, others[1]]) {
+    await page.getByTitle("View monthly totals").click();
+    const downloadButton=button(page,"Download CSV");
+    await downloadButton.scrollIntoViewIfNeeded();
+    if(page===b && process.env.EXPORT_PREVIEW)await page.screenshot({path:process.env.EXPORT_PREVIEW,scale:"css",animations:"disabled"});
+    const pending=page.waitForEvent("download");
+    await downloadButton.click();
+    const file=await pending;
+    assert.equal(file.suggestedFilename(),"SettleNow-"+await page.getByLabel("Statement month").inputValue()+".csv");
+    const csv=await readFile(await file.path(),"utf8");
+    assert.ok(csv.includes('"Curd","600.00"'));
+    assert.equal(csv.split('"120.00"').length-1,5);
+    assert.equal(csv.split('"Payment"').length-1,2);
+    assert.ok(!csv.includes(code) && !csv.includes("Milk") && !csv.includes(room) && !csv.includes("mock.house@demo"));
+    await button(page,"Back to chat").click();
+    await text(page,page===b?"You owe ₹20":"You owe ₹120").waitFor();
+  }
+  console.log("Downloaded monthly CSV, revised expense, individual shares and two payments passed");
+  await a.getByTitle("View monthly totals").click();
+  await button(a,"Add monthly").click();
+  await a.getByLabel("Expense to repeat").selectOption(id);
+  await a.getByLabel("Day of the month (IST)").selectOption("1");
+  await button(a,"Schedule monthly").click();
+  await a.getByText(/Next review/).waitFor();
+  await button(a,"Back to chat").click();
+  assert.equal(await a.getByText(/monthly bill due/).count(),0);
+  await query("UPDATE recurring_expenses SET next_month='2024-02-01' WHERE source_id=$1",[id]);
+  await query("UPDATE rooms SET updated_at=updated_at+1 WHERE id=$1",[room]);
+  await click(a,"1 monthly bill due · Review");
+  await a.getByText(/Due for review/).waitFor();
+  if(process.env.REPEAT_PREVIEW) await a.screenshot({path:process.env.REPEAT_PREVIEW,scale:"css",animations:"disabled"});
+  await button(a,"Review bill").click();
+  await button(a,"Cancel").click();
+  await button(a,"Review bill").click();
+  await click(a,"Review ₹600");
+  await button(a,"Record this month").click();
+  await a.getByText(/Next review/).waitFor();
+  await text(b,"You owe ₹140").waitFor();
+  await text(others[1],"You owe ₹240").waitFor();
+  await button(a,"Stop").click();
+  await button(a,"Stop repeating").click();
+  await a.getByText(/Next review/).waitFor({state:"hidden"});
+  assert.equal(await b.locator("main").getByText("₹600",{exact:true}).count(),2);
+  console.log("Monthly schedule, due review, cancel, posting, synced balances and stop passed");
   assert.deepEqual(errors,[]);
   assert.equal(await b.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   assert.equal(await b.evaluate(async()=> (await caches.keys()).length>0 && !(await Promise.all((await caches.keys()).map(async k=>(await (await caches.open(k)).keys()).some(r=>r.url.includes("/api/"))))).some(Boolean)),true);
   await b.context().setOffline(true);
+  await b.getByText(/Offline/).first().waitFor();
+  await button(b,"Search expenses").click();
+  await b.getByRole("dialog").getByText("Curd",{exact:true}).first().waitFor();
   await b.reload({waitUntil:"domcontentloaded"});
   await b.getByText(/Offline/).first().waitFor();
   console.log("Partial, full, deep link, history, layout and offline checks passed");

@@ -5,7 +5,9 @@ import { deriveBalances } from "../lib/ledger.js";
 import { buildSettlementView } from "../lib/settlementsView.js";
 import {
   claimsFor,
+  schedulesFor,
   appendBill,
+  editBill,
   appendSettlement,
   cachedBalances,
   loadSettlements,
@@ -15,9 +17,20 @@ import MessageBubble from "./MessageBubble.jsx";
 import SettlementBadge from "./SettlementBadge.jsx";
 import SettlementOverlay from "./SettlementOverlay.jsx";
 import ExpenseSheet from "./ExpenseSheet.jsx";
+import ExpenseHistory from "./ExpenseHistory.jsx";
+import ExpenseSearch from "./ExpenseSearch.jsx";
 import NumpadIcon from "./NumpadIcon.jsx";
 
 import Footer from "./Footer.jsx";
+
+function revealEntry(id) {
+  const target = document.getElementById("entry-" + id);
+  if (!target) return;
+  target.scrollIntoView({ block: "center", behavior: "instant" });
+  target.classList.remove("entry-focus");
+  void target.offsetWidth; // Restart the highlight on repeated selections.
+  target.classList.add("entry-focus");
+}
 
 function DayDivider({ ts }) {
   return (
@@ -48,8 +61,12 @@ const payerLabel = (bill, payerParticipates) => {
 /* ── Main ChatScreen ─────────────────────────────────────────────────── */
 export default function ChatScreen({ user, members, ledger, bills, sync, onRefreshBills, onBack, onLogout, onMonthlyTotals, onMonthlyHistory }) {
   const [showSettlement, setShowSettlement] = useState(false);
+  const [searching, setSearching] = useState(false);
   const [showExpenseSheet, setShowExpenseSheet] = useState(false);
+  const [editing,setEditing]=useState(null);
+  const [historyBill,setHistoryBill]=useState(null);
   const claims=claimsFor(ledger.id,user.id);
+  const due = schedulesFor(ledger.id,user.id)?.filter(item => item.ready).length;
   const settlements = loadSettlements(ledger.id);
   const entries = [...bills,...settlements].sort((a,b)=>a.timestamp-b.timestamp || a.id.localeCompare(b.id));
   const serverBalances = cachedBalances(ledger.id);
@@ -82,10 +99,8 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
     const link = new URLSearchParams(location.search);
     if (link.get("room") !== ledger.id) return;
     if (claims.some(c=>c.id===link.get("entry"))) setShowSettlement(true);
-    const target = document.getElementById("entry-"+link.get("entry"));
     history.replaceState(null,"","/");
-    target?.scrollIntoView({block:"center", behavior:"instant"});
-    target?.classList.add("entry-focus");
+    revealEntry(link.get("entry"));
   },[sync,ledger.id]);
 
   async function save(action) {
@@ -96,9 +111,18 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
     try {
       await action();
       setShowExpenseSheet(false);
+      setEditing(null);
       return true;
-    } catch {
-      setError("Save unconfirmed. Check the refreshed balance before retrying.");
+    } catch (err) {
+      const message={
+        edit_conflict:"This expense changed on another device. Reopen it to see the latest version.",
+        awaiting_confirmation:"A payment is awaiting confirmation. Resolve it before changing this split.",
+        unchanged:"No changes to save.",
+        invalid_split:"Check the amount and selected shares.",
+        payer_only:"Only the original payer can edit this expense."
+      }[err.message];
+      setError(message || "Save unconfirmed. Check the refreshed balance before retrying.");
+      if(err.message==="edit_conflict")setEditing(null);
       return false;
     } finally {
       onRefreshBills();
@@ -110,7 +134,7 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
   const recordSettlement = ({ to, amountPaise }) => save(() =>
     appendSettlement({ ledgerId: ledger.id, fromUserId: user.id, toUserId: to, amountPaise, status: "COMPLETED" })
   );
-  const send = spec => save(() => appendBill({
+  const send = spec => save(() => editing ? editBill(editing,spec) : appendBill({
     id: genUuid(), ledgerId: ledger.id, payerId: user.id, timestamp: Date.now(), ...spec,
   }));
 
@@ -155,8 +179,19 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
               )}
             </span>
           </div>
+          <button aria-label="Search expenses" aria-haspopup="dialog" onClick={() => setSearching(true)}
+            className="grid size-11 shrink-0 place-items-center rounded-full text-champagne active:bg-white/10">
+            <svg aria-hidden="true" className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" strokeLinecap="round" />
+            </svg>
+          </button>
         </div>
       </header>
+
+      {searching && <ExpenseSearch key={ledger.id} bills={bills} members={members} onClose={id => {
+        setSearching(false);
+        if (id) revealEntry(id);
+      }} />}
 
       {sync === "Synced" && (
         <div className="relative z-20 mx-auto h-0 w-full max-w-3xl shrink-0">
@@ -169,6 +204,10 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
         </div>
       )}
 
+      {sync === "Synced" && due > 0 && <button onClick={onMonthlyTotals}
+        className="mt-10 min-h-10 bg-ivory text-sm italic text-wine">
+        {due} monthly {due === 1 ? "bill" : "bills"} due · Review
+      </button>}
       {/* Scrollable chat area */}
       <main className="mx-auto w-full max-w-3xl flex-1 overflow-y-auto px-4 pb-24 pt-11">
         {entries.length === 0 ? (
@@ -201,6 +240,8 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
                 {newDay && <DayDivider ts={b.timestamp} />}
                 <MessageBubble
                   bill={b}
+                  onHistory={Number.isInteger(b.revision) && !ledger.offlineOnly ? ()=>setHistoryBill(b) : null}
+                  onEdit={b.payerId===user.id && sync==="Synced" ? ()=>{setError("");setEditing(b);} : null}
                   person={payer}
                   mine={b.payerId === user.id}
                   splitLabel={payerLabel(b, participates)}
@@ -232,14 +273,16 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
       )}
 
       {/* Add-expense bottom sheet with split modes */}
-      {showExpenseSheet && (
+      {historyBill && <ExpenseHistory bill={historyBill} members={members} onClose={()=>setHistoryBill(null)}/>}
+      {(showExpenseSheet || editing) && (
         <ExpenseSheet
+          original={editing}
           user={user}
           members={members}
           saving={saving}
           sync={sync}
           onSend={send}
-          onClose={() => { if (!saving) setShowExpenseSheet(false); }}
+          onClose={() => { if (!saving) {setShowExpenseSheet(false);setEditing(null);} }}
         />
       )}
     </div>
