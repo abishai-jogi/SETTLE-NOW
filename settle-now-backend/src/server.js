@@ -28,7 +28,7 @@ async function ensureSchema() {
     const { query, usesPrivateSchema } = await import("./db.js");
     if (usesPrivateSchema()) {
         // Cloud DDL is applied once using db/supabase-start.sql.
-        await query("SELECT 1 FROM login_sessions,ledger_requests,push_devices,push_events,upi_claims,upi_profiles LIMIT 0");
+        await query("SELECT 1 FROM login_sessions,ledger_requests,push_devices,push_events,upi_claims,upi_profiles,notifications,notification_settings LIMIT 0");
         return;
     }
     const schemaPath = path.join(here, "..", "db", "schema.sql");

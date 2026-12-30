@@ -19,12 +19,30 @@ export function publicKey() {
   return VAPID_PRIVATE_KEY && VAPID_SUBJECT && VAPID_PUBLIC_KEY || null;
 }
 
+// Inbox entries are per member, independent of device permissions. Delivery
+// preferences suppress the push only, so muted activity is still reviewable.
+const fanOut = `
+  INSERT INTO push_events(device,event_key,room_id,entry_id,kind)
+  SELECT d.id,n.room_id||':'||n.event_key,n.room_id,n.entry_id,n.kind
+  FROM added n
+  JOIN login_sessions s ON s.user_id=n.user_id AND s.expires_at>now()
+  JOIN push_devices d ON d.session_digest=s.digest
+  LEFT JOIN notification_settings p ON p.user_id=n.user_id
+  CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE p.zone)::time AS local_time) t
+  WHERE NOT COALESCE(n.room_id=ANY(p.muted),false)
+    AND (n.kind<>'reminder' OR COALESCE(p.reminders,true))
+    AND (p.quiet_start IS NULL OR CASE WHEN p.quiet_start<p.quiet_end
+      THEN t.local_time<p.quiet_start OR t.local_time>=p.quiet_end
+      ELSE t.local_time>=p.quiet_end AND t.local_time<p.quiet_start END)
+  ON CONFLICT DO NOTHING`;
+
 export async function enqueue(client, room, entry, kind, recipients) {
-  await client.query(`INSERT INTO push_events(device,event_key,room_id,entry_id,kind)
-    SELECT d.id,$1,$2,$3,$4 FROM push_devices d
-    JOIN login_sessions s ON s.digest=d.session_digest
-    WHERE s.user_id=ANY($5::uuid[]) AND s.expires_at>now()
-    ON CONFLICT DO NOTHING`,[kind+":"+entry,room,entry,kind,recipients]);
+  await client.query(`WITH added AS (
+    INSERT INTO notifications(user_id,event_key,room_id,entry_id,kind)
+    SELECT user_id,$1,$2,$3,$4 FROM room_members
+    WHERE room_id=$2 AND user_id=ANY($5::uuid[]) AND NOT is_deleted
+    ON CONFLICT DO NOTHING RETURNING *
+  ) ${fanOut}`,[kind+":"+entry,room,entry,kind,recipients]);
 }
 
 // Only pairs with no activity for 24 hours qualify. One reminder per debtor and room per UTC day.
@@ -40,17 +58,34 @@ export async function reminders() {
     SELECT room_id,a,b,sum(delta) amount,max(stamp) stamp,(array_agg(id ORDER BY stamp DESC,id))[1] entry
     FROM (SELECT * FROM movement UNION ALL SELECT room_id,b,a,-delta,stamp,id FROM movement) m
     GROUP BY room_id,a,b HAVING sum(delta)>0 AND max(stamp)<extract(epoch FROM now()-interval '24 hours')*1000
-  )
-  INSERT INTO push_events(device,event_key,room_id,entry_id,kind)
-  SELECT DISTINCT ON (d.id,x.room_id) d.id,'daily:'||x.room_id||':'||(now() AT TIME ZONE 'UTC')::date,
-    x.room_id,x.entry,'reminder' FROM due x
-  JOIN rooms r ON r.id=x.room_id AND NOT r.is_deleted
-  JOIN login_sessions s ON x.a=s.user_id AND s.expires_at>now()
-  JOIN push_devices d ON d.session_digest=s.digest
-  WHERE NOT EXISTS (SELECT 1 FROM upi_claims c WHERE c.room_id=x.room_id AND c.payer=x.a AND c.recipient=x.b AND c.state='WAITING')
-  ORDER BY d.id,x.room_id,x.amount DESC,x.b
-  ON CONFLICT DO NOTHING`);
+  ), added AS (
+    INSERT INTO notifications(user_id,event_key,room_id,entry_id,kind)
+    SELECT DISTINCT ON (x.a,x.room_id) x.a,'daily:'||(now() AT TIME ZONE 'UTC')::date,
+      x.room_id,x.entry,'reminder' FROM due x
+    JOIN rooms r ON r.id=x.room_id AND NOT r.is_deleted
+    JOIN room_members m ON m.room_id=x.room_id AND m.user_id=x.a AND NOT m.is_deleted
+    WHERE NOT EXISTS (SELECT 1 FROM upi_claims c WHERE c.room_id=x.room_id AND c.payer=x.a AND c.recipient=x.b AND c.state='WAITING')
+    ORDER BY x.a,x.room_id,x.amount DESC,x.b
+    ON CONFLICT DO NOTHING RETURNING *
+  ) ${fanOut}`);
+  await query("DELETE FROM notifications WHERE created_at<now()-interval '30 days'");
   await query("DELETE FROM push_events WHERE created_at<now()-interval '8 days'");
+}
+
+export async function sendTest(device,send=webpush.sendNotification.bind(webpush)) {
+  try {
+    await send({endpoint:device.endpoint,keys:device.keys},JSON.stringify({kind:"test"}),{
+      TTL:60,timeout:6000,vapidDetails:{subject:process.env.VAPID_SUBJECT,
+        publicKey:publicKey(),privateKey:process.env.VAPID_PRIVATE_KEY}
+    });
+    return 202; // Accepted by the provider. Only the user can verify display.
+  } catch(error) {
+    if ([404,410].includes(error.statusCode)) {
+      await query("DELETE FROM push_devices WHERE id=$1",[device.id]);
+      return 410;
+    }
+    return 502;
+  }
 }
 
 // Claim before sending. An ambiguous provider timeout must never generate a second send.

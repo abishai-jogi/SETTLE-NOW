@@ -43,6 +43,7 @@ await query(fs.readFileSync(path.join(here, "..", "db", "schema.sql"), "utf8"));
 await query(fs.readFileSync(path.join(here, "..", "migrations", "002_split_settlement.sql"), "utf8"));
 await query(fs.readFileSync(path.join(here,"..","migrations","003_delivery.sql"),"utf8"));
 await query(fs.readFileSync(path.join(here,"..","migrations","004_upi.sql"),"utf8"));
+await query(fs.readFileSync(path.join(here,"..","migrations","005_notifications.sql"),"utf8"));
 await query("TRUNCATE conflict_log, settlements, expense_participants, expenses, room_members, rooms, users CASCADE");
 
 // ── HTTP harness ──
@@ -545,7 +546,7 @@ await test("UPI profile privacy, claim races, recipient-only receipt and payment
     assert.equal(data.claims.length,0);
   }
   const events=await query("SELECT kind FROM push_events WHERE entry_id=$1",[claim.reference]);
-  assert.deepEqual(events.rows.map(e=>e.kind).sort(),["claimed","partial","partial"]);
+  assert.deepEqual(events.rows.map(e=>e.kind).sort(),["partial","partial"]);
   claim.reference=uuid(); claim.amountPaise=6000;
   assert.equal((await send()).status,200);
   assert.equal((await bill(bob,alice,1000)).status,200);
@@ -559,6 +560,65 @@ await test("UPI profile privacy, claim races, recipient-only receipt and payment
   assert.equal((await address()).status,403);
   assert.equal((await profile("")).status,200);
   assert.equal((await act(alice,"GET","/me/upi")).body.vpa,"");
+});
+
+await test("Private inbox, joins, room mute, quiet hours, notification test and dismissal",async()=>{
+  const {sendTest}=await import("../src/delivery.js");
+  const act=(user,method,path,body)=>api(method,path,body,tokens.get(user));
+  const inbox=async user=>(await act(user,"GET","/notifications")).body;
+  assert.equal((await api("GET","/notifications",null,null)).status,401);
+  assert.ok((await inbox(bob)).some(n=>n.kind==="declined"));
+  assert.ok((await inbox(alice)).every(n=>n.kind!=="claimed" || !n.unread));
+  assert.ok((await inbox(alice)).some(n=>n.kind==="cancelled"));
+  const room=(await act(alice,"POST","/rooms/create",{name:"Alert room"})).body.ledger;
+  const join=()=>act(bob,"POST","/rooms/join",{invite_code:room.invite_code});
+  await join(); await join();
+  const entries=async user=>(await inbox(user)).filter(n=>n.room===room.id);
+  const joined=await entries(alice);
+  assert.equal(joined.length,1);
+  assert.equal(joined[0].kind,"joined");
+  assert.equal((await entries(carol)).length,0);
+  const read=user=>act(user,"POST","/notifications/read",{ids:[joined[0].id]});
+  await read(bob);
+  assert.equal((await entries(alice))[0].unread,true);
+  await read(alice);
+  assert.equal((await entries(alice))[0].unread,false);
+  const settings=(user,overrides)=>act(user,"PUT","/notifications/preferences",{
+    muted:[],reminders:true,start:null,end:null,zone:"Asia/Kolkata",...overrides});
+  assert.equal((await settings(carol,{muted:[room.id]})).status,422);
+  assert.equal((await settings(bob,{zone:"unknown"})).status,422);
+  assert.equal((await settings(bob,{muted:[room.id]})).status,204);
+  const status=await act(bob,"POST","/push/status",{});
+  assert.deepEqual(status.body.preferences.muted,[room.id]);
+  async function expense(count){
+    const id=uuid();
+    const data={expense_id:id,paid_by:alice,amount_paise:1000,participant_ids:[bob]};
+    for(let i=0;i<2;i++)assert.equal((await act(alice,"POST","/rooms/"+room.id+"/expenses",data)).status,200);
+    assert.equal((await entries(bob)).filter(n=>n.entry===id).length,1);
+    assert.equal((await query("SELECT 1 FROM push_events WHERE entry_id=$1",[id])).rowCount,count);
+  }
+  await expense(0);
+  const clock=offset=>new Date(Date.now()+offset*60000).toISOString().slice(11,16);
+  assert.equal((await settings(bob,{zone:"UTC",start:clock(-60),end:clock(60)})).status,204);
+  await expense(0);
+  assert.equal((await settings(bob,{zone:"UTC",start:clock(60),end:clock(120)})).status,204);
+  await expense(1);
+  const fake={id:uuid(),endpoint:"https://fcm.googleapis.com/fake",keys:{}};
+  assert.equal(await sendTest(fake,async(_,body)=>assert.deepEqual(JSON.parse(body),{kind:"test"})),202);
+  assert.equal(await sendTest(fake,async()=>{throw {statusCode:410};}),410);
+  assert.equal(await sendTest(fake,async()=>{throw {statusCode:500};}),502);
+  const {generateVAPIDKeys}=await import("web-push");
+  const keys=generateVAPIDKeys();
+  const endpoint="https://fcm.googleapis.com/fcm/send/"+uuid();
+  process.env.VAPID_PRIVATE_KEY=keys.privateKey;
+  try {
+    const device={endpoint,keys:{p256dh:keys.publicKey,auth:crypto.randomBytes(16).toString("base64url")}};
+    assert.equal((await act(bob,"POST","/push/enable",device)).status,204);
+    assert.equal((await act(bob,"POST","/push/status",{endpoint})).body.enabled,true);
+    await query("UPDATE push_devices SET last_test=now() WHERE endpoint=$1",[endpoint]);
+    for(const user of [alice,bob]) assert.equal((await act(user,"POST","/push/test",{endpoint})).status,429);
+    assert.equal((await act(bob,"POST","/push/disable",{endpoint})).status,204);
+  } finally {delete process.env.VAPID_PRIVATE_KEY;}
 });
 
 /* ── cleanup ── */

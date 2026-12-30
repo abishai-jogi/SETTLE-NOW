@@ -86,6 +86,61 @@ try {
   const room=response.url().split("/").at(-2);
   for(const p of others) await text(p,"You owe ₹100").waitFor();
   console.log("Five browser contexts agreed on the expense with alerts denied");
+  // Replace the browser push API and the push provider. No external subscription or send.
+  const simulation=others[3];
+  await simulation.addInitScript(()=>{
+    Object.defineProperty(Notification,"permission",{get:()=>"granted"});
+    Notification.requestPermission=async()=>"granted";
+    let active=null;
+    PushManager.prototype.getSubscription=async()=>active;
+    PushManager.prototype.subscribe=async({applicationServerKey})=>{
+      if(applicationServerKey.length!==65)throw Error("invalid applicationServerKey");
+      active={endpoint:"https://fcm.googleapis.com/fcm/send/local-mock",toJSON(){return {endpoint:this.endpoint};},
+        unsubscribe:async()=>{active=null;return true;}};
+      return active;
+    };
+  });
+  let enabled=false,attempts=0;
+  await simulation.route("**/api/push/*",async route=>{
+    const action=route.request().url().split("/").pop();
+    const body=route.request().postDataJSON();
+    if(action==="status")return route.fulfill({json:{key:"B"+"A".repeat(86),enabled,cron:true}});
+    assert.ok(body.endpoint.endsWith("local-mock"));
+    if(action==="test"){assert.ok(enabled);attempts++;}
+    else enabled=action==="enable";
+    await route.fulfill({status:action==="test"?202:204});
+  });
+  await simulation.goto(url);
+  await button(simulation,"Enable alerts").waitFor();
+  await simulation.getByRole("button",{name:/Inbox/}).click();
+  const panel=simulation.locator("dialog[open]");
+  await panel.getByText("Settings",{exact:true}).click();
+  await panel.getByText("Alerts are off.").waitFor();
+  await panel.getByText("Enable alerts").click();
+  await panel.getByText("Send test").click();
+  await panel.getByText(/Test accepted/).waitFor();
+  assert.equal(attempts,1);
+  await panel.getByText("Turn off alerts").click();
+  await panel.getByText("Alerts are off.").waitFor();
+  assert.equal(enabled,false);
+  await simulation.goto(url+"/?room="+room+"&entry="+id);
+  await simulation.locator(".entry-focus").waitFor();
+  console.log("Device opt-in, isolated test and opt-out passed with simulated push");
+  await b.goto(url);
+  await b.getByRole("button",{name:/Inbox [1-9]/}).click();
+  const inbox=b.locator('dialog[open]');
+  await inbox.getByText("A shared expense was recorded").waitFor();
+  await inbox.getByText("Settings",{exact:true}).click();
+  await inbox.getByLabel("Quiet hours").check();
+  await inbox.getByLabel("Elm House").check();
+  await inbox.getByText("Save preferences").click();
+  await inbox.getByText("Preferences saved across your devices.").waitFor();
+  await inbox.getByText("Back to inbox").click();
+  await inbox.getByText("Mark all read").click();
+  await inbox.getByText("Mark all read").waitFor({state:"hidden"});
+  await inbox.getByText("A shared expense was recorded").click();
+  await b.locator(".entry-focus").waitFor();
+  console.log("Private inbox, alert settings, unread badge and expense navigation passed");
   if(process.env.TEST_UPI){
     const open=async (p,amount)=>{
       await button(p,"Settlement status").click();

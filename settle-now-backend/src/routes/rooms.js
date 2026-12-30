@@ -79,11 +79,14 @@ router.post("/rooms/join", async (req, res) => {
             if (!members.rows.some(row => row.user_id === dbUserId)) {
                 if (members.rowCount >= 10) return "full";
                 await client.query("INSERT INTO room_members(room_id,user_id,joined_at) VALUES ($1,$2,$3) ON CONFLICT(room_id,user_id) DO UPDATE SET is_deleted=false", [id,dbUserId,Date.now()]);
+                await enqueue(client,id,dbUserId,"joined",members.rows.map(m=>m.user_id));
+                result.joined=true;
             }
             return result;
         });
         if (!room) return res.status(404).json({ error: "room_not_found" });
         if (room === "full") return res.status(409).json({ error: "room_full" });
+        if (room.joined) afterCommit();
         const roomId = room.rows[0].id;
 
         // Fetch all current members with their colors
@@ -685,7 +688,7 @@ async function transition(req,res,next) {
       if (status==="COMPLETED") {
         const due=await outstandingPaise(client,id,row.from_user,row.to_user);
         await enqueue(client,id,sid,due>0?"partial":"cleared",[row.from_user,row.to_user]);
-      }
+      } else await enqueue(client,id,sid,"voided",[row.to_user]);
       return 200;
     });
     if (code!==200) return res.status(code).json({error:"transition_denied"});

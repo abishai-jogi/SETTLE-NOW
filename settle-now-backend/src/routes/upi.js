@@ -105,7 +105,14 @@ router.patch("/rooms/:id/claims/:reference",endpoint(async ({params:{id,referenc
         (id,room_id,from_user,to_user,amount_cents,status,method,settled_at,created_by,created_at,updated_at,is_deleted)
         VALUES($1,$2,$3,$4,$5,'COMPLETED','UPI',$6,$3,$6,$6,false)`,[reference,id,payer,recipient,amount,now]);
       await enqueue(client,id,reference,left?"partial":"cleared",[payer,recipient]);
+    } else {
+      await enqueue(client,id,reference,state.toLowerCase(),[state==="DECLINED" ? payer : recipient]);
     }
+    // A resolved request must no longer invite a second confirmation.
+    await client.query(`WITH seen AS (
+      UPDATE notifications SET read_at=now()
+      WHERE room_id=$1 AND entry_id=$2 AND kind='claimed' AND read_at IS NULL
+    ) DELETE FROM push_events WHERE room_id=$1 AND entry_id=$2 AND kind='claimed' AND claimed_at IS NULL`,[id,reference]);
     await client.query("UPDATE upi_claims SET state=$2,resolved_at=$3 WHERE id=$1",[reference,state,now]);
   });
   afterCommit();

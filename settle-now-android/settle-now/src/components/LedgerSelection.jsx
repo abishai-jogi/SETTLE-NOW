@@ -149,7 +149,7 @@ export default function LedgerSelection({
         </p>
       </div>
 
-      {!device && <DeviceControls />}
+      {!device && <DeviceControls ledgers={myLedgers.filter(l=>!l.offlineOnly)} onSelectLedger={onSelectLedger} />}
       {!device && listState && <p role="status">{listState} <button className="underline" onClick={retry}>Refresh</button></p>}
       {!device && <>
       <div className="w-full max-w-sm space-y-3">

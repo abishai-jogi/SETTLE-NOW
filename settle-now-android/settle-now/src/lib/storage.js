@@ -94,12 +94,21 @@ export function claimsFor(room,user) {
   return currentClaims?.room===room && currentClaims.user===user ? currentClaims.items : [];
 }
 
+export async function notifications(action="",body) {
+  const response=await request(API_BASE+"/api/notifications"+action,body ? {
+    method:action==="/preferences"?"PUT":"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)
+  } : {});
+  if(!response.ok) throw new Error("Inbox unavailable");
+  if(!action) return response.json();
+}
+
 export async function pushSettings(action, subscription) {
   const response = await request(API_BASE + "/api/push/" + action, {
     method:"POST", headers:{"Content-Type":"application/json"},
     body:JSON.stringify(subscription || {})
   });
-  if (!response.ok) throw new Error("Push unavailable");
+  if (!response.ok) throw Object.assign(new Error("Push unavailable"),{status:response.status});
   return action === "status" ? response.json() : null;
 }
 

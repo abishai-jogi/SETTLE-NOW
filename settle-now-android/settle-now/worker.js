@@ -16,7 +16,15 @@ self.addEventListener("fetch", e => {
 });
 self.addEventListener("push", e => e.waitUntil((async () => {
   const {tag,room,entry,kind} = e.data.json();
+  if (kind==="test") {
+    await self.registration.showNotification("Settle Now",{body:"Test alert received on this device.",icon:"/icon-192.png",tag:"test",data:{}});
+    return;
+  }
   const body = {
+    joined:"A roommate joined your ledger.",
+    cancelled:"A payment claim was cancelled.",
+    declined:"Your payment claim was declined.",
+    voided:"A payment record was voided.",
     expense:"A shared expense was recorded.",
     claimed:"A payment needs your confirmation.",
     payment:"A payment was recorded.",
@@ -24,10 +32,12 @@ self.addEventListener("push", e => e.waitUntil((async () => {
     cleared:"A balance was cleared.",
     reminder:"You have an outstanding balance."
   }[kind];
-  if (!body || !/^[a-f0-9-]{36}$/.test(room) || !/^[a-f0-9-]{36}$/.test(entry)) return;
+  if (typeof body!=="string" || !/^[a-f0-9-]{36}$/.test(room) || !/^[a-f0-9-]{36}$/.test(entry)) return;
   await self.registration.showNotification("Settle Now", {
     tag, renotify:false, body, icon:"/icon-192.png", data:{room,entry}
   });
+  const windows=await self.clients.matchAll({type:"window"});
+  for (const client of windows) client.postMessage({type:"inbox-changed"});
 })()));
 self.addEventListener("notificationclick", e => {
   e.notification.close();

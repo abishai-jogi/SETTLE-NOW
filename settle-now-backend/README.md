@@ -135,3 +135,13 @@ The one online-required flow. Looks up the room by code, upserts the joining use
 Response: `{ server_time_ms, changes: { users: [...], rooms: [...], ... } }`
 
 All rows are scoped to rooms the caller belongs to; each list contains only rows whose cursor column (`updated_at`, `joined_at` for members) is greater than the client's cursor, oldest first, capped per batch.
+
+## Notifications
+
+For an existing Supabase deployment, run the SQL printed by `node scripts/prepare-supabase.mjs` from the repository root in the private settle_now schema **before** upgrading the API. The script prints a transaction including migration 005 and revokes direct client access. Verify that notifications and notification_settings have row security enabled and push_devices has last_test. Local server startup applies migrations automatically to public.
+
+Configure VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (a monitored mailto URI) and CRON_SECRET as server environment variables. Keep any existing signing pair. Changing it requires new device subscriptions. For a new installation use the installed web-push library's generateVAPIDKeys() and a separate random cron secret. Never put private values in frontend variables, logs or source control.
+
+The Vercel schedule calls /api/reminders daily at 12:00 UTC. A bearer CRON_SECRET is required. The inbox works without push permission. It displays up to 100 entries from 30 days and checks active ledger membership. Quiet hours, ledger mutes and reminder preferences suppress device alerts only. Signing out ends the push subscription binding. After signing in, check this device under Your Ledgers → Inbox → Settings.
+
+To verify delivery on a consenting device, enable alerts and tap Send test. On iPhone, launch from the Home Screen. A 202 response means the provider accepted the request. Confirm the notification appears on the device. Only that session's registered endpoint is eligible and the test is limited to once per minute. Backend integration and browser tests use simulated delivery and disposable data.
