@@ -1,6 +1,7 @@
 import {outstandingPaise,hasClaim} from "../lib/outstanding.js";
 import {openClaims} from "./upi.js";
-import expenseEdits from "./expenseEdits.js";
+import expenseEdits,{recentDeletes} from "./expenseEdits.js";
+import {roomSettings,activeMembers} from "./roomSettings.js";
 import recurring, {advance, schedules} from "./recurring.js";
 import { replay, recordRoomChange, afterCommit } from "../delivery.js";
 import { Router } from "express";
@@ -27,6 +28,8 @@ function generateInviteCode(length = 6) {
   }
   return code;
 }
+
+router.patch("/rooms/:id/settings",roomSettings(generateInviteCode));
 
 // ── CREATE a new ledger (room) ────────────────────────────────────────
 router.post("/rooms/create", async (req, res) => {
@@ -121,23 +124,27 @@ router.post("/rooms/join", async (req, res) => {
 });
 
 // ── GET a ledger by ID — returns current members (for sync/refresh) ──
-async function details(id, query) {
+async function details(id, query, user) {
     const room = await query(
-      "SELECT id, name, invite_code, created_by, created_at FROM rooms WHERE id = $1 AND is_deleted = FALSE LIMIT 1",
-      [id]
+      `SELECT id, name, invite_code, created_by, created_at FROM rooms
+       WHERE id=$1 AND NOT is_deleted AND EXISTS
+        (SELECT 1 FROM room_members WHERE room_id=$1 AND user_id=$2 AND NOT is_deleted)`,
+      [id,user]
     );
     if (!room.rows.length) {
       return null;
     }
     const roomId = room.rows[0].id;
-    const members = await query(
-      `SELECT u.id, u.name, u.color FROM users u
-       JOIN room_members rm ON rm.user_id = u.id
-       WHERE rm.room_id = $1 AND rm.is_deleted = FALSE
-       ORDER BY rm.joined_at ASC`,
-      [roomId]
-    );
+    const {rows}=await query(`SELECT u.id,u.name,u.color,m.is_deleted AS former
+      FROM room_members m JOIN users u ON u.id=m.user_id
+      WHERE m.room_id=$1 AND (NOT m.is_deleted OR EXISTS (
+        SELECT 1 FROM expenses e LEFT JOIN expense_participants p ON p.expense_id=e.id
+        WHERE e.room_id=$1 AND NOT e.is_deleted AND (e.paid_by=u.id OR p.user_id=u.id)
+        UNION ALL SELECT 1 FROM settlements s WHERE s.room_id=$1 AND NOT s.is_deleted AND u.id IN (s.from_user,s.to_user)
+      )) ORDER BY m.joined_at ASC`,[roomId]);
+    const members=rows.filter(m=>!m.former).map(({id,name,color})=>({id,name,color}));
     return ({
+      former:rows.filter(m=>m.former),
       ledger: {
         id: room.rows[0].id,
         name: room.rows[0].name,
@@ -145,8 +152,8 @@ async function details(id, query) {
         created_by: room.rows[0].created_by,
         created_at: room.rows[0].created_at,
       },
-      members: members.rows,
-      member_ids: members.rows.map(m => m.id),
+      members,
+      member_ids: members.map(m => m.id),
       whole_rupee_splits: true,
     });
 }
@@ -309,6 +316,7 @@ router.post("/rooms/:id/expenses", async (req, res) => {
     await withTransaction(async (client) => {
       const lock = await client.query("SELECT id FROM rooms WHERE id=$1 AND NOT is_deleted FOR UPDATE", [id]);
       if (!lock.rowCount) throw Object.assign(new Error(), {code:"closed"});
+      if(!await activeMembers(client,id,[paid_by,...participants]))throw Object.assign(new Error(),{code:"closed"});
       const fields = ["expense",id,paid_by,amountPaise,type,description || "",allocation.shares];
       const occurrence = req.body.occurrence;
       if (occurrence !== undefined) fields.push(occurrence?.id, occurrence?.date);
@@ -366,10 +374,11 @@ router.delete("/rooms/:id", async (req, res) => {
     }
     const now = Date.now();
     await withTransaction(async client => {
-      await client.query(
-        "UPDATE rooms SET is_deleted = TRUE, updated_at = $2 WHERE id = $1",
-        [id, now]
+      const deleted=await client.query(
+        "UPDATE rooms SET is_deleted = TRUE, updated_at = $2 WHERE id = $1 AND created_by=$3 AND NOT is_deleted",
+        [id, now,user_id]
       );
+      if(!deleted.rowCount)throw Object.assign(new Error(),{code:"creator_changed"});
       // Soft-delete ALL room content so every device's next sync reflects the deletion
       await client.query(
         "UPDATE expenses SET is_deleted = TRUE, updated_at = $2 WHERE room_id = $1 AND is_deleted = FALSE",
@@ -391,6 +400,7 @@ router.delete("/rooms/:id", async (req, res) => {
     });
     res.json({ ok: true });
   } catch (err) {
+    if(err.code==="creator_changed")return res.status(403).json({error:"owner_only"});
     console.error("[rooms/delete]", err.code);
     res.status(500).json({ error: "internal" });
   }
@@ -650,6 +660,7 @@ router.post("/rooms/:id/settlements", async (req, res) => {
       // Serialize concurrent payments for this room before reading the remaining debt.
       const lock = await client.query("SELECT id FROM rooms WHERE id=$1 AND NOT is_deleted FOR UPDATE", [id]);
       if (!lock.rowCount) return false;
+      if(!await activeMembers(client,id,[from_user,to_user]))return false;
       if (await replay(client,dbId,["payment",id,from_user,to_user,amountPaise,st,me,note || ""])) return true;
       const now = Date.now();
       if (await hasClaim(client,id,from_user,to_user)) throw Object.assign(new Error(),{code:"balance_changed"});
@@ -692,6 +703,7 @@ async function transition(req,res,next) {
       if (!row) return 404;
       if ((await client.query("SELECT 1 FROM upi_claims WHERE id=$1", [sid])).rowCount) return 403;
       if (row.from_user !== req.user.id) return 403;
+      if(!await activeMembers(client,id,[row.from_user,row.to_user]))return 403;
       if (row.status===status) return 200;
       if (row.status==="VOID" || status==="PENDING") return 409;
       await client.query("UPDATE settlements SET status=$2, updated_at=$3, settled_at=CASE WHEN $2='COMPLETED' THEN $3 ELSE settled_at END WHERE id=$1",[sid,status,Date.now()]);
@@ -710,9 +722,9 @@ router.patch("/rooms/:id/settlements/:sid",transition);
 router.delete("/rooms/:id/settlements/:sid",transition);
 
 async function snapshot(id, run, user) {
-  const room = await details(id, run);
+  const room = await details(id, run, user);
   if (!room) return null;
-  return { ...room, schedules:await schedules(run,id,user), claims:await openClaims(run,id,user), ...await expenses(id, run), ...await payments(id, run), balances: await balances(id, run) };
+  return { ...room, removedBills:await recentDeletes(run,id,user), schedules:await schedules(run,id,user), claims:await openClaims(run,id,user), ...await expenses(id, run), ...await payments(id, run), balances: await balances(id, run) };
 }
 function readRoom(load) {
   return async ({params: {id},user}, res, next) => {
@@ -721,7 +733,8 @@ function readRoom(load) {
         await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
         const run = client.query.bind(client);
         if (load !== snapshot && load !== details &&
-            !(await run("SELECT 1 FROM rooms WHERE id=$1 AND NOT is_deleted", [id])).rowCount) return null;
+            !(await run(`SELECT 1 FROM rooms r JOIN room_members m ON m.room_id=r.id
+              WHERE r.id=$1 AND NOT r.is_deleted AND m.user_id=$2 AND NOT m.is_deleted`, [id,user.id])).rowCount) return null;
         return load(id, run, user.id);
       });
       if (!result) return res.status(404).json({error:"room_not_found"});

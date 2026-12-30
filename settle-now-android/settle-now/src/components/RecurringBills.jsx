@@ -21,7 +21,7 @@ export default function RecurringBills({ ledgerId, user, members, bills, sync, r
   if (!items) return null;
   const mine = bills.filter(b => b.payerId === user.id).sort((a,b) => b.timestamp-a.timestamp);
   const scheduled = new Set(items.map(item => item.source));
-  const options = mine.filter(b => !scheduled.has(b.id));
+  const options = mine.filter(b => !scheduled.has(b.id) && b.splitAmongIds.every(id=>members.some(m=>m.id===id)));
   const disabled = saving || sync !== "Synced";
 
   async function save(action) {
@@ -102,7 +102,7 @@ export default function RecurringBills({ ledgerId, user, members, bills, sync, r
         </div>}
       </article>;
     })}
-    {review && <ExpenseSheet original={review.bill} recurring user={user} members={members}
+    {review && <ExpenseSheet original={review.bill} recurring user={user} members={members} bills={bills}
       saving={saving} sync={sync} onClose={() => {if (!saving) setReview(null);}}
       onSend={spec => save(() => appendBill({
         ...spec, ledgerId, payerId:user.id, id:genUuid(),

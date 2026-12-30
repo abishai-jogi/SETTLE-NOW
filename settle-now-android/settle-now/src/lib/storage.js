@@ -101,6 +101,9 @@ export function changeSchedule(room,body) {
 export function claimsFor(room,user) {
   return currentClaims?.room===room && currentClaims.user===user ? currentClaims.items : [];
 }
+export function undoFor(room,user) {
+  return currentClaims?.room===room && currentClaims.user===user ? currentClaims.undo : [];
+}
 
 export async function notifications(action="",body) {
   const response=await request(API_BASE+"/api/notifications"+action,body ? {
@@ -489,7 +492,8 @@ export async function syncRoom(id, version, signal) {
   const { bills, settlements, balances } = data;
   if (signal.aborted || user!==loadSavedUser() || !Array.isArray(bills) || !Array.isArray(settlements) ||
       !balances?.nets || !applyRoom(id, data)) return null;
-  currentClaims={room:id,user:loadSavedUser(),items:data.claims || [],schedules:data.schedules};
+  const undo=(data.removedBills||[]).map(item=>({...item,until:Date.now()+item.remaining}));
+  currentClaims={room:id,user:loadSavedUser(),items:data.claims || [],schedules:data.schedules,undo};
   const payments = settlements.map(item => ({...item, ledgerId:id}));
   const otherBills = loadAllBillsLocal().filter(item => item.ledgerId !== id);
   const otherPayments = loadAllSettlements().filter(item => item.ledgerId !== id);
@@ -672,6 +676,9 @@ function applyRoom(ledgerId, data) {
     const idx = ledgers.findIndex(l => l.id === ledgerId);
     if (idx >= 0) {
       ledgers[idx].memberIds = data.member_ids;
+      ledgers[idx].name = data.ledger.name;
+      ledgers[idx].inviteCode = data.ledger.invite_code;
+      ledgers[idx].former = data.former || [];
       ledgers[idx].wholeRupees = data.whole_rupee_splits === true;
       if (data.ledger && data.ledger.created_by) {
         ledgers[idx].createdBy = data.ledger.created_by;

@@ -160,11 +160,13 @@ router.post("/auth/logout", route(async (req, res) => {
 
 router.get("/me/rooms", route(async (req, res) => {
   const rooms = await getPool().query(
-    `SELECT r.id,r.name,r.invite_code AS "inviteCode",r.created_by AS "createdBy",
-            r.created_at AS "createdAt",r.is_deleted AS deleted,
-            ARRAY(SELECT user_id FROM ${schema}.room_members WHERE room_id=r.id AND NOT is_deleted ORDER BY joined_at) AS "memberIds"
+    `SELECT r.id,CASE WHEN NOT m.is_deleted THEN r.name END AS name,
+            CASE WHEN NOT m.is_deleted THEN r.invite_code END AS "inviteCode",
+            CASE WHEN NOT m.is_deleted THEN r.created_by END AS "createdBy",
+            r.created_at AS "createdAt",(r.is_deleted OR m.is_deleted) AS deleted,
+            ARRAY(SELECT user_id FROM ${schema}.room_members WHERE room_id=r.id AND NOT is_deleted AND NOT m.is_deleted ORDER BY joined_at) AS "memberIds"
      FROM ${schema}.rooms r JOIN ${schema}.room_members m ON m.room_id=r.id
-     WHERE m.user_id=$1 AND (NOT m.is_deleted OR r.is_deleted) ORDER BY r.created_at DESC`,
+     WHERE m.user_id=$1 ORDER BY r.created_at DESC`,
     [req.user.id]
   );
   res.json({ rooms: rooms.rows });

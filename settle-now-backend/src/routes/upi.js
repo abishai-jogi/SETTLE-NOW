@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { activeMembers } from "./roomSettings.js";
 import { query, withTransaction } from "../db.js";
 import { afterCommit, recordRoomChange, replay } from "../delivery.js";
 import { outstandingPaise, hasClaim } from "../lib/outstanding.js";
@@ -38,12 +39,9 @@ router.put("/me/upi",endpoint(async ({user,body})=>{
 
 // The account middleware checks membership first. Recheck both parties under the room lock.
 async function pair(client,room,payer,recipient) {
-  const result=await client.query(`SELECT r.id FROM rooms r
-    JOIN room_members a ON a.room_id=r.id AND a.user_id=$2 AND NOT a.is_deleted
-    JOIN room_members b ON b.room_id=r.id AND b.user_id=$3 AND NOT b.is_deleted
-    WHERE r.id=$1 AND NOT r.is_deleted AND a.user_id<>b.user_id FOR UPDATE OF r`,
-    [room,payer,recipient]);
-  if (!result.rowCount) fail(403,"membership_required");
+  const result=await client.query("SELECT id FROM rooms WHERE id=$1 AND NOT is_deleted FOR UPDATE",[room]);
+  if(!result.rowCount || payer===recipient || !await activeMembers(client,room,[payer,recipient]))
+    fail(403,"membership_required");
 }
 
 router.get("/rooms/:id/upi/:recipient",endpoint(async ({user,params:{id,recipient}})=>{

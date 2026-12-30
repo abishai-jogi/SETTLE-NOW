@@ -7,7 +7,7 @@ import { defaultValues } from "../lib/splitDefaults.js";
 import Avatar from "./Avatar.jsx";
 import Numpad from "./Numpad.jsx";
 
-const SUGGESTIONS = ["Curd", "Curries", "Milk"];
+import { suggestions } from "../lib/household.js";
 
 const MODES = [
   { key: "EQUAL", label: "Equal" },
@@ -28,7 +28,8 @@ const MODES = [
  * onSend receives a canonical bill:
  * { amount_paise, description, splitType, payerParticipates, splitAmongIds, shares[] }
  */
-export default function ExpenseSheet({ user, members, onSend, onClose, saving, sync, original, recurring=false }) {
+export default function ExpenseSheet({ user, members, onSend, onClose, saving, sync, original, recurring=false, bills=[] }) {
+  const items=useMemo(()=>suggestions(bills),[bills]);
   const [draft, setDraft] = useState(original ? String(original.amount_paise/100) : "");
   const [step, setStep] = useState(recurring ? "split" : original ? "purpose" : "amount");
   const [purpose, setPurpose] = useState(original?.description || "");
@@ -248,13 +249,14 @@ export default function ExpenseSheet({ user, members, onSend, onClose, saving, s
                 />
               </div>
               <div className="grid grid-cols-3 gap-2">
-                {SUGGESTIONS.map(item => (
+                {items.map(item => (
                   <button
                     key={item}
                     type="button"
                     aria-pressed={purpose.trim() === item}
                     onClick={() => setPurpose(item)}
-                    className="rounded-full border border-gold/60 bg-ivory py-2 text-charcoal transition active:scale-95 aria-pressed:bg-charcoal aria-pressed:text-ivory"
+                    title={item}
+                    className="truncate rounded-full border border-gold/60 bg-ivory px-2 py-2 text-charcoal transition active:scale-95 aria-pressed:bg-charcoal aria-pressed:text-ivory"
                   >
                     {item}
                   </button>

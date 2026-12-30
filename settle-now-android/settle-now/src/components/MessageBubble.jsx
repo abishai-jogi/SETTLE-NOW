@@ -5,7 +5,7 @@ import Avatar from "./Avatar.jsx";
 const REVEAL = 52;
 const clamp = n => Math.max(0, Math.min(1, n));
 
-export default function MessageBubble({ bill, person, mine, splitLabel, onEdit, onHistory }) {
+export default function MessageBubble({ bill, person, mine, splitLabel, onEdit, onHistory, onDelete }) {
   const gesture = useRef(null);
   const suppressClick = useRef(false);
   const payment = useRef(null);
@@ -157,11 +157,12 @@ export default function MessageBubble({ bill, person, mine, splitLabel, onEdit, 
           </button>
         </div>
         {open && onHistory && (
-          <div className={`flex items-center gap-4 text-sm italic text-wine ${mine?"justify-end":"justify-start"}`}>
+          <div className={`flex flex-wrap items-center gap-x-3 text-sm italic text-wine ${mine?"justify-end":"justify-start"}`}>
             {onEdit && <button className="min-h-10 px-1" onClick={()=>{setOpen(false);onEdit();}}>Edit</button>}
             <button className="min-h-10 px-1" onClick={()=>{setOpen(false);onHistory();}}>
               {bill.revision ? "Edited · History" : "History"}
             </button>
+            {onDelete && <button className="min-h-11 px-1" onClick={()=>{setOpen(false);onDelete();}}>Delete</button>}
           </div>
         )}
       </div>

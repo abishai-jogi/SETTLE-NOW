@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { activeMembers } from "./roomSettings.js";
 import { query, withTransaction } from "../db.js";
 import { allocate } from "../lib/splitEngine.js";
 import { afterCommit, recordRoomChange, replay } from "../delivery.js";
@@ -72,6 +73,7 @@ router.patch(path,endpoint(async ({params:{id,expense},body,user})=>{
     const before=amounts(previous.shares), after=amounts(replacement.shares);
     const others=[...new Set([...before.keys(),...after.keys()])].filter(p=>p!==user.id);
     const affected=others.filter(p=>(before.get(p)??0)!==(after.get(p)??0));
+    if(affected.some(p=>!active.has(p)))fail(409,"former_member");
     if(affected.length){
       const pending=await client.query(`SELECT 1 FROM upi_claims WHERE room_id=$1 AND state='WAITING'
         AND ((payer=$2 AND recipient=ANY($3::uuid[])) OR (recipient=$2 AND payer=ANY($3::uuid[])))`,[id,user.id,affected]);
@@ -96,5 +98,46 @@ router.patch(path,endpoint(async ({params:{id,expense},body,user})=>{
   });
   if(changed)afterCommit();
   return {ok:true,expense_id:expense,revision:revision+1,request_id};
+}));
+const undoWindow=60000;
+export async function recentDeletes(run,room,user) {
+  const rows=await run(`SELECT id,description,revision,updated_at FROM expenses
+    WHERE room_id=$1 AND paid_by=$2 AND is_deleted AND updated_at>$3 ORDER BY updated_at DESC`,
+    [room,user,Date.now()-undoWindow]);
+  return rows.rows.map(row=>({id:row.id,description:row.description,revision:row.revision,
+    remaining:Math.max(0,Number(row.updated_at)+undoWindow-Date.now())}));
+}
+
+router.patch(path+"/visibility",endpoint(async ({params:{id,expense},body,user})=>{
+  const {action,revision}=body||{};
+  if(!["delete","undo"].includes(action)||!Number.isSafeInteger(revision)||revision<0)fail(422,"invalid_change");
+  const remove=action==="delete";
+  await withTransaction(async client=>{
+    const room=await client.query("SELECT id FROM rooms WHERE id=$1 AND NOT is_deleted FOR UPDATE",[id]);
+    if(!room.rowCount)fail(404,"room_not_found");
+    const {rows:[bill]}=await client.query("SELECT paid_by,revision,is_deleted,updated_at,description,amount_cents,split_type FROM expenses WHERE room_id=$1 AND id=$2 FOR UPDATE",[id,expense]);
+    if(!bill)fail(404,"expense_missing");
+    if(user.id!==bill.paid_by)fail(403,"payer_only");
+    if(bill.revision!==revision || bill.is_deleted===remove)fail(409,"edit_conflict");
+    const now=Date.now();
+    if(!remove && now-Number(bill.updated_at)>=undoWindow)fail(409,"undo_expired");
+    const parts=await client.query("SELECT user_id,share_cents FROM expense_participants WHERE expense_id=$1 AND NOT is_deleted ORDER BY user_id",[expense]);
+    const others=parts.rows.map(p=>p.user_id).filter(uid=>uid!==user.id);
+    if(!await activeMembers(client,id,[user.id,...others]))fail(409,"former_member");
+    const pending=await client.query(`SELECT 1 FROM upi_claims WHERE room_id=$1 AND state='WAITING'
+      AND ((payer=$2 AND recipient=ANY($3::uuid[])) OR (recipient=$2 AND payer=ANY($3::uuid[])))`,[id,user.id,others]);
+    if(pending.rowCount)fail(409,"awaiting_confirmation");
+    if((await client.query("SELECT 1 FROM recurring_expenses WHERE source_id=$1 AND active",[expense])).rowCount)
+      fail(409,"stop_schedule");
+    await client.query("UPDATE expenses SET is_deleted=$2,updated_at=$3,revision=revision+1 WHERE id=$1",[expense,remove,now]);
+    const kind=remove?"removed":"restored";
+    const previous={description:bill.description,amount:Number(bill.amount_cents),type:bill.split_type,
+      shares:parts.rows.map(p=>({user_id:p.user_id,share_paise:Number(p.share_cents)}))};
+    await client.query(`INSERT INTO expense_edits(expense_id,revision,editor,edited_at,previous,replacement)
+      VALUES($1,$2,$3,$4,$5,$6)`,[expense,revision+1,user.id,now,previous,{...previous,action:kind}]);
+    await recordRoomChange(client,id,expense,kind,others,kind+":"+expense+":"+(revision+1));
+  });
+  afterCommit();
+  return {ok:true};
 }));
 export default router;

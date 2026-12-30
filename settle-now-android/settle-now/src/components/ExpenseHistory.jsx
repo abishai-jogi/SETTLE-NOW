@@ -48,7 +48,8 @@ export default function ExpenseHistory({bill,members,onClose}){
       !data ? <p className="pb-5">History unavailable. <button className="text-wine underline" onClick={()=>setRetry(v=>v+1)}>Retry</button></p> :
       <ol>{data.edits.map((edit,i)=><Version key={edit.revision} name={name}
         data={edit.replacement} by={name(edit.editor)} date={edit.edited_at}
-        label={i===0?"Current · edit "+edit.revision:"Edit "+edit.revision}/>)}
+        label={edit.replacement.action==="removed"?"Deleted":edit.replacement.action==="restored"?"Restored":
+          i===0?"Current · edit "+edit.revision:"Edit "+edit.revision}/>)}
         <Version name={name} data={first} by={name(bill.payerId)} date={bill.timestamp}
           label={data.edits.length?"Original expense":"Original expense · no edits"}/>
       </ol>}

@@ -659,6 +659,76 @@ await test("Recovery requires proof, rotates once and revokes all sessions witho
   assert.equal((await reset({code:success.recoveryCode,password:uuid()})).status,200);
 });
 
+await test("Room settings protect balances, revoke old codes and keep history",async()=>{
+  const ledger=(await api("POST","/rooms/create",{name:"Flat"},tokens.get(alice))).body.ledger;
+  const path="/rooms/"+ledger.id;
+  const join=(person,code)=>api("POST","/rooms/join",{invite_code:code},tokens.get(person));
+  const change=(person,body)=>api("PATCH",path+"/settings",body,tokens.get(person));
+  const read=(person=alice)=>api("GET",path+"/snapshot",null,tokens.get(person));
+  for(const person of [bob,carol])assert.equal((await join(person,ledger.invite_code)).status,200);
+  for(const action of ["rename","remove","rotate"])assert.equal((await change(bob,{action,member:carol,name:"Mine"})).status,403);
+  assert.equal((await change(alice,{action:"rename",name:"  Home  "})).status,200);
+  assert.equal((await change(alice,{action:"rotate"})).status,200);
+  const current=(await read()).body.ledger;
+  assert.equal(current.name,"Home");
+  assert.notEqual(current.invite_code,ledger.invite_code);
+  assert.equal((await join(dave,ledger.invite_code)).status,404);
+  const bill=async(payer,other)=>{
+    const expense_id=uuid();
+    assert.equal((await api("POST",path+"/expenses",{expense_id,paid_by:payer,participant_ids:[other],amount_paise:10000})).status,200);
+    return expense_id;
+  };
+  await bill(alice,bob);
+  const prior=await bill(bob,carol);
+  assert.equal((await read()).body.balances.nets[bob],0);
+  assert.equal((await change(bob,{action:"leave"})).status,409);
+  assert.equal((await change(alice,{action:"remove",member:bob})).status,409);
+  for(const [from_user,to_user] of [[bob,alice],[carol,bob]]){
+    assert.equal((await api("POST",path+"/settlements",{settlement_id:uuid(),from_user,to_user,amount_paise:10000})).status,200);
+  }
+  assert.equal((await change(alice,{action:"remove",member:bob})).status,200);
+  assert.equal((await read(bob)).status,403);
+  const tombstone=(await api("GET","/me/rooms",null,tokens.get(bob))).body.rooms.find(r=>r.id===ledger.id);
+  assert.ok(tombstone.deleted&&!tombstone.inviteCode&&!tombstone.name);
+  const after=(await read()).body;
+  assert.ok(after.former.some(p=>p.id===bob)&&after.bills.some(b=>b.id===prior));
+  assert.equal((await join(bob,current.invite_code)).status,404);
+  assert.equal((await change(alice,{action:"leave"})).status,422);
+  assert.equal((await change(alice,{action:"leave",successor:carol})).status,200);
+  assert.equal((await read(carol)).body.ledger.created_by,carol);
+  assert.equal((await read()).status,403);
+});
+
+await test("Expense deletion and undo serialize, expire and keep actual payments",async()=>{
+  const ledger=(await api("POST","/rooms/create",{name:"Undo"},tokens.get(alice))).body.ledger;
+  const path="/rooms/"+ledger.id;
+  await api("POST","/rooms/join",{invite_code:ledger.invite_code},tokens.get(bob));
+  const expense_id=uuid();
+  const visibility=(user,action,revision)=>api("PATCH",path+"/expenses/"+expense_id+"/visibility",{action,revision},tokens.get(user));
+  const read=async(user=alice)=>(await api("GET",path+"/snapshot",null,tokens.get(user))).body;
+  await api("POST",path+"/expenses",{expense_id,paid_by:alice,participant_ids:[alice,bob],amount_paise:10000});
+  await api("POST",path+"/settlements",{settlement_id:uuid(),from_user:bob,to_user:alice,amount_paise:2000});
+  assert.equal((await visibility(bob,"delete",0)).status,403);
+  assert.equal((await visibility(alice,"delete",1)).status,409);
+  const twice=await Promise.all([visibility(alice,"delete",0),visibility(alice,"delete",0)]);
+  assert.deepEqual(twice.map(x=>x.status).sort(),[200,409]);
+  const result=await read();
+  assert.equal(result.bills.length,0);
+  assert.equal(result.removedBills[0].revision,1);
+  assert.equal(result.balances.nets[bob],2000);
+  assert.equal((await read(bob)).removedBills.length,0);
+  assert.equal((await visibility(bob,"undo",1)).status,403);
+  assert.equal((await visibility(alice,"undo",1)).status,200);
+  assert.equal((await visibility(alice,"undo",1)).status,409);
+  const restored=await read();
+  assert.equal(restored.balances.nets[bob],-3000);
+  assert.equal(restored.settlements.length,1);
+  assert.equal((await visibility(alice,"delete",2)).status,200);
+  await query("UPDATE expenses SET updated_at=updated_at-61000 WHERE id=$1",[expense_id]);
+  assert.equal((await visibility(alice,"undo",3)).status,409);
+  assert.equal((await read()).removedBills.length,0);
+});
+
 await test("Monthly schedules are payer-only, calendar-based and atomic across devices", async()=>{
   const ledger=(await api("POST","/rooms/create",{name:"Rent"},tokens.get(alice))).body.ledger;
   const path="/rooms/"+ledger.id;

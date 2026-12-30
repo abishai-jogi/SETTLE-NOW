@@ -21,6 +21,8 @@ self.addEventListener("push", e => e.waitUntil((async () => {
     return;
   }
   const body = {
+    removed:"A shared expense was deleted.",
+    restored:"A shared expense was restored.",
     joined:"A roommate joined your ledger.",
     cancelled:"A payment claim was cancelled.",
     declined:"Your payment claim was declined.",

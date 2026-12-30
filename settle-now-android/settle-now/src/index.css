@@ -128,7 +128,10 @@ body {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 button { touch-action: manipulation; }
-button:focus-visible, input:focus-visible { outline: 2px solid #ac8548; outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #ac8548; outline-offset: 2px; }
+dialog[open] { animation: pop-in .16s ease-out; overscroll-behavior: contain; }
+button:not(:disabled):active { filter: brightness(.94); }
+button:disabled { cursor: default; }
 @media (pointer: coarse) {
   input, textarea { font-size: max(16px, 1em); }
   button:not([class*="absolute"]) { min-height: 44px; }

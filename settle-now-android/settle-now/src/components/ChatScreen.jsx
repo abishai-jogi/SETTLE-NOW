@@ -5,6 +5,8 @@ import { deriveBalances } from "../lib/ledger.js";
 import { buildSettlementView } from "../lib/settlementsView.js";
 import {
   claimsFor,
+  paymentApi,
+  undoFor,
   schedulesFor,
   appendBill,
   editBill,
@@ -65,6 +67,19 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
   const [showExpenseSheet, setShowExpenseSheet] = useState(false);
   const [editing,setEditing]=useState(null);
   const [historyBill,setHistoryBill]=useState(null);
+  const [deleting,setDeleting]=useState(null);
+  const deleteDialog=useRef(null);
+  useEffect(()=>{if(deleting)deleteDialog.current.showModal();},[deleting]);
+  const everyone = [...members,...(ledger.former||[])];
+  const people = new Map(everyone.map(m=>[m.id,m]));
+  const removed = undoFor(ledger.id,user.id);
+  const [,expireUndo]=useState(0);
+  const undo=removed.find(item=>item.until>Date.now());
+  useEffect(()=>{
+    if(!undo)return;
+    const timer=setTimeout(()=>expireUndo(n=>n+1),Math.max(1,undo.until-Date.now()+10));
+    return ()=>clearTimeout(timer);
+  },[undo]);
   const claims=claimsFor(ledger.id,user.id);
   const due = schedulesFor(ledger.id,user.id)?.filter(item => item.ready).length;
   const settlements = loadSettlements(ledger.id);
@@ -116,6 +131,9 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
     } catch (err) {
       const message={
         edit_conflict:"This expense changed on another device. Reopen it to see the latest version.",
+        stop_schedule:"Stop this recurring bill in Monthly Totals before deleting it.",
+        former_member:"This split includes a former member. Their settled balance is protected.",
+        undo_expired:"The one-minute undo period has ended.",
         awaiting_confirmation:"A payment is awaiting confirmation. Resolve it before changing this split.",
         unchanged:"No changes to save.",
         invalid_split:"Check the amount and selected shares.",
@@ -137,6 +155,9 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
   const send = spec => save(() => editing ? editBill(editing,spec) : appendBill({
     id: genUuid(), ledgerId: ledger.id, payerId: user.id, timestamp: Date.now(), ...spec,
   }));
+  function changeVisibility(bill,action) {
+    return save(()=>paymentApi("/rooms/"+ledger.id+"/expenses/"+bill.id+"/visibility","PATCH",{revision:bill.revision,action}));
+  }
 
   return (
     <div className="paper flex h-full flex-col overflow-hidden">
@@ -188,7 +209,7 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
         </div>
       </header>
 
-      {searching && <ExpenseSearch key={ledger.id} bills={bills} members={members} onClose={id => {
+      {searching && <ExpenseSearch key={ledger.id} bills={bills} members={everyone} onClose={id => {
         setSearching(false);
         if (id) revealEntry(id);
       }} />}
@@ -223,7 +244,7 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
             const prev = entries[i - 1];
             const newDay = !prev || dayKey(prev.timestamp) !== dayKey(b.timestamp);
             if (b.fromUserId) {
-              const name = id => id===user.id ? "You" : members.find(m=>m.id===id)?.name || "Member";
+              const name = id => id===user.id ? "You" : people.get(id)?.name || "Member";
               return <div key={b.id} id={"entry-"+b.id}>
                 {newDay && <DayDivider ts={b.timestamp}/>}
                 <div className="mx-auto my-3 w-fit max-w-full break-words rounded-2xl border border-sage/30 bg-ivory px-4 py-2 text-center text-sage">
@@ -232,7 +253,7 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
                 </div>
               </div>;
             }
-            const payer = members.find((m) => m.id === b.payerId);
+            const payer = people.get(b.payerId);
             if (!payer) return null;
             const participates = b.payerParticipates ?? b.payer_participates ?? true;
             return (
@@ -240,6 +261,7 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
                 {newDay && <DayDivider ts={b.timestamp} />}
                 <MessageBubble
                   bill={b}
+                  onDelete={b.payerId===user.id && sync==="Synced" ? ()=>setDeleting(b) : null}
                   onHistory={Number.isInteger(b.revision) && !ledger.offlineOnly ? ()=>setHistoryBill(b) : null}
                   onEdit={b.payerId===user.id && sync==="Synced" ? ()=>{setError("");setEditing(b);} : null}
                   person={payer}
@@ -255,6 +277,24 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
       </main>
 
       {/* Floating Numpad Icon (bottom-right) */}
+      {deleting&&<dialog ref={deleteDialog} aria-label="Delete expense" onClose={()=>setDeleting(null)}
+        className="paper m-auto w-[90vw] max-w-sm rounded-2xl border border-gold/50 bg-ivory p-5 text-charcoal shadow-xl backdrop:bg-charcoal/50">
+        <h2 className="font-display text-2xl italic">Delete this expense?</h2>
+        <div className="my-3 flex justify-between gap-3 border-y border-gold/40 py-3">
+          <span className="min-w-0 break-words">{deleting.description||"Expense"}</span>
+          <strong>{formatPaise(deleting.amount_paise)}</strong>
+        </div>
+        <p className="mb-4 text-faded">Balances will update. Recorded payments stay in the ledger. You have one minute to undo.</p>
+        <div className="flex justify-between">
+          <button className="min-h-11 px-2" onClick={()=>deleteDialog.current.close()}>Cancel</button>
+          <button className="min-h-11 rounded-xl bg-wine px-4 text-ivory" disabled={saving||sync!=="Synced"}
+            onClick={()=>{deleteDialog.current.close();changeVisibility(deleting,"delete");}}>Delete expense</button>
+        </div>
+      </dialog>}
+      {undo&&sync==="Synced"&&<div role="status" className="fixed bottom-6 left-4 z-40 flex max-w-[calc(100vw-7rem)] items-center gap-3 rounded-xl bg-charcoal px-4 text-ivory shadow-lg">
+        <span className="truncate">{undo.description||"Expense"} deleted</span>
+        <button disabled={saving} className="min-h-12 text-champagne underline" onClick={()=>changeVisibility(undo,"undo")}>Undo</button>
+      </div>}
       {sync === "Synced" && <NumpadIcon onClick={() => setShowExpenseSheet(true)} accentHex={user.color} />}
 
       {/* Settlement Overlay — every owe and owed in one list */}
@@ -273,9 +313,10 @@ export default function ChatScreen({ user, members, ledger, bills, sync, onRefre
       )}
 
       {/* Add-expense bottom sheet with split modes */}
-      {historyBill && <ExpenseHistory bill={historyBill} members={members} onClose={()=>setHistoryBill(null)}/>}
+      {historyBill && <ExpenseHistory bill={historyBill} members={everyone} onClose={()=>setHistoryBill(null)}/>}
       {(showExpenseSheet || editing) && (
         <ExpenseSheet
+          bills={bills}
           original={editing}
           user={user}
           members={members}

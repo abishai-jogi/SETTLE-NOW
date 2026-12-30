@@ -1,28 +1,19 @@
 import { money } from "../lib/format.js";
-import { sumSince } from "../lib/ledger.js";
+import { useState } from "react";
+import { spending } from "../lib/household.js";
+import RoomSettings from "./RoomSettings.jsx";
 import Avatar from "./Avatar.jsx";
 import Footer from "./Footer.jsx";
 import MonthlyExport from "./MonthlyExport.jsx";
 import RecurringBills from "./RecurringBills.jsx";
 
-/**
- * Monthly Totals page — shows each member's total paid this calendar month.
- * Reached by tapping the ledger name in the chat header.
- */
-export default function MonthlyTotals({ user, members, bills, ledgerId, sync, refresh, onBack, onMonthlyHistory }) {
-  // Calculate each member's total paid this month (trailing 30 days)
-  const totals = members.map((m) => ({
-    ...m,
-    totalPaid: sumSince(bills, m.id, 30),
-  }));
-
-  // Sort highest to lowest
-  totals.sort((a, b) => b.totalPaid - a.totalPaid);
-
-  const groupTotal = totals.reduce((s, t) => s + t.totalPaid, 0);
+export default function MonthlyTotals({ user, members, bills, ledger, ledgerId, sync, refresh, onBack, onLeave, onMonthlyHistory }) {
+  const [weekly,setWeekly]=useState(false);
+  const everyone=[...members,...(ledger.former||[]).map(m=>({...m,former:true}))];
+  const {totals,groupTotal,start}=spending(bills,everyone,weekly);
 
   return (
-    <div className="paper flex h-screen flex-col overflow-hidden">
+    <div className="paper flex h-full flex-col overflow-hidden">
       <header className="sticky top-0 z-30 shadow-md">
         <div className="bg-charcoal text-ivory">
           <div className="mx-auto flex w-full max-w-3xl items-center gap-3 px-4 pb-3 pt-3">
@@ -38,13 +29,13 @@ export default function MonthlyTotals({ user, members, bills, ledgerId, sync, re
             </button>
             <div className="min-w-0 flex-1">
               <h1 className="truncate font-display text-xl leading-none">
-                Monthly Totals
+                {weekly?"Weekly Totals":"Monthly Totals"}
               </h1>
-              <p className="mt-1 text-[9px] uppercase tracking-[0.35em] text-champagne">
-                Trailing 30 days · {members.length} member{members.length !== 1 ? "s" : ""}
+              <p className="mt-1 text-xs italic text-champagne">
+                {weekly?"Since Mon, "+start.toLocaleDateString("en-IN",{day:"numeric",month:"short"}):"Last 30 days"} · {members.length} member{members.length !== 1 ? "s" : ""}
               </p>
             </div>
-            {/* History bubble — top-right of nav bar, theme color, spaced from corner */}
+            {sync!=="Device only"&&<RoomSettings {...{user,members,ledger,sync,refresh,onLeave}}/>}
             <button
               type="button"
               onClick={onMonthlyHistory}
@@ -89,6 +80,10 @@ export default function MonthlyTotals({ user, members, bills, ledgerId, sync, re
       </header>
 
       <main className="mx-auto w-full max-w-3xl flex-1 overflow-y-auto px-4 pb-6 pt-4">
+        <div className="mb-4 flex rounded-full border border-gold/40 bg-ivory/70 p-1">
+          {["Last 30 days","This week"].map((label,i)=><button key={label} aria-pressed={weekly===!!i}
+            onClick={()=>setWeekly(!!i)} className="min-h-10 flex-1 rounded-full text-base italic transition-colors aria-pressed:bg-charcoal aria-pressed:text-champagne">{label}</button>)}
+        </div>
         <div className="space-y-2">
           {totals.map((t, i) => {
             const isMe = t.id === user.id;
@@ -120,7 +115,7 @@ export default function MonthlyTotals({ user, members, bills, ledgerId, sync, re
                 {/* Name */}
                 <div className="min-w-0 flex-1">
                   <p className={`truncate text-sm font-medium ${isMe ? "text-charcoal" : "text-ink"}`}>
-                    {t.name}
+                    {t.name}{t.former?" · Former":""}
                     {isMe && (
                       <span className="ml-2 text-[9px] uppercase tracking-[0.15em] opacity-50">
                         you
@@ -151,7 +146,7 @@ export default function MonthlyTotals({ user, members, bills, ledgerId, sync, re
           })}
         </div>
         <RecurringBills ledgerId={ledgerId} user={user} members={members} bills={bills} sync={sync} refresh={refresh} />
-        <MonthlyExport ledgerId={ledgerId} members={members} bills={bills} sync={sync} />
+        <MonthlyExport ledgerId={ledgerId} members={everyone} bills={bills} sync={sync} />
         <Footer />
       </main>
     </div>

@@ -290,6 +290,8 @@ export default function App() {
   if (view === "monthlyTotals") {
     return (
       <MonthlyTotals
+        ledger={currentLedger}
+        onLeave={()=>setSelectedLedgerId(null)}
         refresh={refreshRoom}
         ledgerId={currentLedger.id}
         sync={sync}

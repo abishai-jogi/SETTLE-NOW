@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { randomUUID } from "node:crypto";
+import { activeMembers } from "./roomSettings.js";
 import { withTransaction } from "../db.js";
 
 const router = Router();
@@ -45,13 +46,15 @@ router.post("/rooms/:id/recurring", async ({params:{id},user,body},res,next) => 
     await withTransaction(async client => {
       const locked = await client.query(`SELECT r.id FROM rooms r JOIN room_members m ON m.room_id=r.id
         WHERE r.id=$1 AND m.user_id=$2 AND NOT r.is_deleted AND NOT m.is_deleted FOR UPDATE OF r`,[id,user.id]);
-      if (!locked.rowCount) conflict();
+        if (!locked.rowCount || !await activeMembers(client,id,[user.id])) conflict();
       if (action==="start") {
         const result = await client.query(`
           INSERT INTO recurring_expenses(source_id,schedule_id,day_of_month,next_month)
           SELECT id,$4,$5,greatest(${month}, (date_trunc('month',to_timestamp(created_at/1000.0)
               AT TIME ZONE 'Asia/Kolkata') + interval '1 month')::date)
           FROM expenses WHERE room_id=$1 AND paid_by=$2 AND id=$3 AND NOT is_deleted
+          AND NOT EXISTS (SELECT 1 FROM expense_participants ep JOIN room_members m ON m.room_id=$1 AND m.user_id=ep.user_id
+            WHERE ep.expense_id=$3 AND NOT ep.is_deleted AND m.is_deleted)
           ON CONFLICT (source_id) DO UPDATE SET active=true, schedule_id=excluded.schedule_id,
             day_of_month=excluded.day_of_month, next_month=greatest(recurring_expenses.next_month,excluded.next_month)
           WHERE NOT recurring_expenses.active`,[id,user.id,source,randomUUID(),day]);
